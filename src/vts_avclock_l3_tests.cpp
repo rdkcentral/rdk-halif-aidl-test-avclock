@@ -109,7 +109,7 @@
 #include "vts_avclock_parse_testconfig.h"
 
 #include "vts_avclock.h"
-#include "vts_avclock_l3_session.h"
+#include "vts_avclock_test.h"
 
 extern const char *gAudioModuleName;
 
@@ -375,7 +375,7 @@ IAVBufferHelper *VTS_L3_AVClock::mAVbufferHelper;
 UT_ADD_TEST_TO_GROUP(VTS_L3_AVClock, UT_TESTS_L3)
 
 /*
- * New L3 flow (AVClockSession: setup -> runTest -> validate -> cleanup).
+ * New L3 flow (AVClockTest: setup -> runTest -> validate -> cleanup).
  */
 
 /*
@@ -511,12 +511,12 @@ static void runAVClockScenario(const AVClockScenario& scenario, bool concurrent)
         for (size_t run = 0; run < runCount; run++)
         {
             /* One session per clock instance */
-            std::vector<std::unique_ptr<AVClockSession>> sessions;
+            std::vector<std::unique_ptr<AVClockTest>> sessions;
             for (size_t clockIndex = 0; clockIndex < clockList.size(); clockIndex++)
             {
                 const auto& [clockId, clock, clockControlListener, clockEventListener] = clockList[clockIndex];
                 const size_t resourceIndex = concurrent ? clockIndex : 0;
-                auto session = std::make_unique<AVClockSession>(scenario, clockId, clock, clockControlListener,
+                auto session = std::make_unique<AVClockTest>(scenario, clockId, clock, clockControlListener,
                                                                 VTS_L3_AVClock::mAVBufferManager,
                                                                 VTS_L3_AVClock::mAVbufferHelper, secure);
                 bool hasResources = true;
@@ -551,7 +551,7 @@ static void runAVClockScenario(const AVClockScenario& scenario, bool concurrent)
             {
                 std::vector<std::thread> sessionThreads;
                 for (auto& session : sessions)
-                    sessionThreads.emplace_back(&AVClockSession::execute, session.get());
+                    sessionThreads.emplace_back(&AVClockTest::execute, session.get());
                 for (auto& sessionThread : sessionThreads)
                     sessionThread.join();
             }
@@ -571,18 +571,50 @@ static void runAVClockScenario(const AVClockScenario& scenario, bool concurrent)
     }
 }
 
-static AVClockScenario makeScenario(const char* name, avclock::ClockMode clockMode, bool useAudio, bool useVideo,
-                                    bool usePcr, double playbackRate)
+#define SOURCE_START_DELAY_MS 1000    /* ms - delay of the second source in the "...Before..." scenarios */
+#define PAUSE_AFTER_MS 2000           /* ms - pause this long after the clock is primed */
+#define PAUSE_TIME_MS 1500            /* ms - stay paused this long, then resume (kept short so the sources do not time out) */
+
+/*
+ * L3 scenarios: name, clock mode, audio / video / PCR, audio and video start delay (ms), playback rate,
+ * pause after priming (ms, -1 = no pause) and pause time (ms).
+ * "AudioMaster with video only" and "VideoMaster with audio only" are not included: without the master
+ * source the clock never primes, so the sinks cannot consume and the reused sink tests cannot complete.
+ */
+static const AVClockScenario gAVClockScenarios[] = {
+    {"AutoAudioOnly",                   avclock::ClockMode::AUTO,         true,  false, false, 0,                     0,                     1.0, -1,             0},
+    {"AutoVideoOnly",                   avclock::ClockMode::AUTO,         false, true,  false, 0,                     0,                     1.0, -1,             0},
+    {"AutoAudioVideo",                  avclock::ClockMode::AUTO,         true,  true,  false, 0,                     0,                     1.0, -1,             0},
+    {"AutoAudioBeforeVideo",            avclock::ClockMode::AUTO,         true,  true,  false, 0,                     SOURCE_START_DELAY_MS, 1.0, -1,             0},
+    {"AutoVideoBeforeAudio",            avclock::ClockMode::AUTO,         true,  true,  false, SOURCE_START_DELAY_MS, 0,                     1.0, -1,             0},
+    {"AudioMasterAudioOnly",            avclock::ClockMode::AUDIO_MASTER, true,  false, false, 0,                     0,                     1.0, -1,             0},
+    {"AudioMasterAudioVideo",           avclock::ClockMode::AUDIO_MASTER, true,  true,  false, 0,                     0,                     1.0, -1,             0},
+    {"VideoMasterVideoOnly",            avclock::ClockMode::VIDEO_MASTER, false, true,  false, 0,                     0,                     1.0, -1,             0},
+    {"VideoMasterAudioVideo",           avclock::ClockMode::VIDEO_MASTER, true,  true,  false, 0,                     0,                     1.0, -1,             0},
+    {"PCRMode",                         avclock::ClockMode::PCR,          false, false, true,  0,                     0,                     1.0, -1,             0},
+    {"AutoSetAudioPlayRatePause",       avclock::ClockMode::AUTO,         true,  false, false, 0,                     0,                     1.0, PAUSE_AFTER_MS, PAUSE_TIME_MS},
+    {"AutoSetAudioPlayRateFastForward", avclock::ClockMode::AUTO,         true,  false, false, 0,                     0,                     2.0, -1,             0},
+    {"AutoSetVideoPlayRatePause",       avclock::ClockMode::AUTO,         false, true,  false, 0,                     0,                     1.0, PAUSE_AFTER_MS, PAUSE_TIME_MS},
+    {"AutoSetVideoPlayRateFastForward", avclock::ClockMode::AUTO,         false, true,  false, 0,                     0,                     2.0, -1,             0},
+};
+
+/* Runs the named scenario; the test name is AVClock_<Sequential|Concurrent>_<scenario name> */
+static void runAVClockTest(const std::string& scenarioName, bool concurrent)
 {
-    AVClockScenario scenario;
-    scenario.name = name;
-    scenario.clockMode = clockMode;
-    scenario.useAudio = useAudio;
-    scenario.useVideo = useVideo;
-    scenario.usePcr = usePcr;
-    scenario.playbackRate = playbackRate;
-    return scenario;
+    for (AVClockScenario scenario : gAVClockScenarios)
+    {
+        if (scenario.name == scenarioName)
+        {
+            scenario.name = std::string(concurrent ? "AVClock_Concurrent_" : "AVClock_Sequential_") + scenarioName;
+            runAVClockScenario(scenario, concurrent);
+            return;
+        }
+    }
+    UT_FAIL("Unknown AV clock scenario");
 }
+
+#define SEQUENTIAL false
+#define CONCURRENT true
 
 /*
  * L3 tests. Each runs one scenario sequentially (one clock instance at a time) or concurrently (all
@@ -591,70 +623,158 @@ static AVClockScenario makeScenario(const char* name, avclock::ClockMode clockMo
  * never returns to null or goes backwards once primed, and it runs at the expected rate.
  */
 
-/** @brief AUTO mode with audio only */
+/** @brief AUTO mode, audio only */
 UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoAudioOnly)
 {
-    runAVClockScenario(makeScenario("AVClock_Sequential_AutoAudioOnly", avclock::ClockMode::AUTO, true, false, false, 1.0), false);
+    runAVClockTest("AutoAudioOnly", SEQUENTIAL);
 }
 
 UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoAudioOnly)
 {
-    runAVClockScenario(makeScenario("AVClock_Concurrent_AutoAudioOnly", avclock::ClockMode::AUTO, true, false, false, 1.0), true);
+    runAVClockTest("AutoAudioOnly", CONCURRENT);
 }
 
-/** @brief AUTO mode with video only (no audio sink, so the clock follows the video) */
+/** @brief AUTO mode, video only */
 UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoVideoOnly)
 {
-    runAVClockScenario(makeScenario("AVClock_Sequential_AutoVideoOnly", avclock::ClockMode::AUTO, false, true, false, 1.0), false);
+    runAVClockTest("AutoVideoOnly", SEQUENTIAL);
 }
 
 UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoVideoOnly)
 {
-    runAVClockScenario(makeScenario("AVClock_Concurrent_AutoVideoOnly", avclock::ClockMode::AUTO, false, true, false, 1.0), true);
+    runAVClockTest("AutoVideoOnly", CONCURRENT);
 }
 
-/** @brief AUTO mode with audio and video in the same sync group */
+/** @brief AUTO mode, audio and video in the same sync group */
 UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoAudioVideo)
 {
-    runAVClockScenario(makeScenario("AVClock_Sequential_AutoAudioVideo", avclock::ClockMode::AUTO, true, true, false, 1.0), false);
+    runAVClockTest("AutoAudioVideo", SEQUENTIAL);
 }
 
 UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoAudioVideo)
 {
-    runAVClockScenario(makeScenario("AVClock_Concurrent_AutoAudioVideo", avclock::ClockMode::AUTO, true, true, false, 1.0), true);
+    runAVClockTest("AutoAudioVideo", CONCURRENT);
 }
 
-/** @brief PCR mode: the clock follows the PCR samples; the playback rate must be rejected */
+/** @brief AUTO mode, audio starts first and video joins later */
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoAudioBeforeVideo)
+{
+    runAVClockTest("AutoAudioBeforeVideo", SEQUENTIAL);
+}
+
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoAudioBeforeVideo)
+{
+    runAVClockTest("AutoAudioBeforeVideo", CONCURRENT);
+}
+
+/** @brief AUTO mode, video starts first and audio joins later */
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoVideoBeforeAudio)
+{
+    runAVClockTest("AutoVideoBeforeAudio", SEQUENTIAL);
+}
+
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoVideoBeforeAudio)
+{
+    runAVClockTest("AutoVideoBeforeAudio", CONCURRENT);
+}
+
+/** @brief AUDIO_MASTER mode, audio only */
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AudioMasterAudioOnly)
+{
+    runAVClockTest("AudioMasterAudioOnly", SEQUENTIAL);
+}
+
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AudioMasterAudioOnly)
+{
+    runAVClockTest("AudioMasterAudioOnly", CONCURRENT);
+}
+
+/** @brief AUDIO_MASTER mode, audio drives the clock and video follows */
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AudioMasterAudioVideo)
+{
+    runAVClockTest("AudioMasterAudioVideo", SEQUENTIAL);
+}
+
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AudioMasterAudioVideo)
+{
+    runAVClockTest("AudioMasterAudioVideo", CONCURRENT);
+}
+
+/** @brief VIDEO_MASTER mode, video only */
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_VideoMasterVideoOnly)
+{
+    runAVClockTest("VideoMasterVideoOnly", SEQUENTIAL);
+}
+
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_VideoMasterVideoOnly)
+{
+    runAVClockTest("VideoMasterVideoOnly", CONCURRENT);
+}
+
+/** @brief VIDEO_MASTER mode, video drives the clock and audio follows */
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_VideoMasterAudioVideo)
+{
+    runAVClockTest("VideoMasterAudioVideo", SEQUENTIAL);
+}
+
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_VideoMasterAudioVideo)
+{
+    runAVClockTest("VideoMasterAudioVideo", CONCURRENT);
+}
+
+/** @brief PCR mode, the clock follows the PCR samples; the playback rate must be rejected */
 UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_PCRMode)
 {
-    runAVClockScenario(makeScenario("AVClock_Sequential_PCRMode", avclock::ClockMode::PCR, false, false, true, 1.0), false);
+    runAVClockTest("PCRMode", SEQUENTIAL);
 }
 
 UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_PCRMode)
 {
-    runAVClockScenario(makeScenario("AVClock_Concurrent_PCRMode", avclock::ClockMode::PCR, false, false, true, 1.0), true);
+    runAVClockTest("PCRMode", CONCURRENT);
 }
 
-/** @brief AUTO mode with audio, playback rate 0.0 (paused: the clock must not advance) */
-UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoSetPlayRatePause)
+/** @brief AUTO mode with audio: paused (rate 0.0) for a while and resumed; the clock must not move while paused */
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoSetAudioPlayRatePause)
 {
-    runAVClockScenario(makeScenario("AVClock_Sequential_AutoSetPlayRatePause", avclock::ClockMode::AUTO, true, false, false, 0.0), false);
+    runAVClockTest("AutoSetAudioPlayRatePause", SEQUENTIAL);
 }
 
-UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoSetPlayRatePause)
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoSetAudioPlayRatePause)
 {
-    runAVClockScenario(makeScenario("AVClock_Concurrent_AutoSetPlayRatePause", avclock::ClockMode::AUTO, true, false, false, 0.0), true);
+    runAVClockTest("AutoSetAudioPlayRatePause", CONCURRENT);
 }
 
-/** @brief AUTO mode with audio, playback rate 2.0 (fast forward) */
-UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoSetPlayRateFastForward)
+/** @brief AUTO mode with audio at rate 2.0 (fast forward) */
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoSetAudioPlayRateFastForward)
 {
-    runAVClockScenario(makeScenario("AVClock_Sequential_AutoSetPlayRateFastForward", avclock::ClockMode::AUTO, true, false, false, 2.0), false);
+    runAVClockTest("AutoSetAudioPlayRateFastForward", SEQUENTIAL);
 }
 
-UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoSetPlayRateFastForward)
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoSetAudioPlayRateFastForward)
 {
-    runAVClockScenario(makeScenario("AVClock_Concurrent_AutoSetPlayRateFastForward", avclock::ClockMode::AUTO, true, false, false, 2.0), true);
+    runAVClockTest("AutoSetAudioPlayRateFastForward", CONCURRENT);
+}
+
+/** @brief AUTO mode with video: paused (rate 0.0) for a while and resumed; the clock must not move while paused */
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoSetVideoPlayRatePause)
+{
+    runAVClockTest("AutoSetVideoPlayRatePause", SEQUENTIAL);
+}
+
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoSetVideoPlayRatePause)
+{
+    runAVClockTest("AutoSetVideoPlayRatePause", CONCURRENT);
+}
+
+/** @brief AUTO mode with video at rate 2.0 (fast forward) */
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Sequential_AutoSetVideoPlayRateFastForward)
+{
+    runAVClockTest("AutoSetVideoPlayRateFastForward", SEQUENTIAL);
+}
+
+UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoSetVideoPlayRateFastForward)
+{
+    runAVClockTest("AutoSetVideoPlayRateFastForward", CONCURRENT);
 }
 
 /** @} */ // End of AUDIO_SINK_HALTEST L3 File

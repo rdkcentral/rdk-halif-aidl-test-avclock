@@ -21,17 +21,19 @@
 #include <cmath>
 #include <time.h>
 
-#include "vts_avclock_l3_session.h"
+#include "vts_avclock_test.h"
 
 #define SAMPLE_PERIOD_MS 100          /* ms - how often the sampler reads the clock */
-#define RATE_SETTLE_TIME_MS 500       /* ms - ignored after the clock is primed before measuring the rate */
-#define MIN_RATE_WINDOW_MS 2000       /* ms - shortest window used to measure the rate */
+#define RATE_SETTLE_TIME_MS 300       /* ms - ignored after priming or a rate change before measuring the rate */
+#define MIN_RATE_WINDOW_MS 2000       /* ms - shortest window used to measure a playing rate */
+#define MIN_PAUSE_WINDOW_MS 1000      /* ms - shortest window used to check that a paused clock does not move */
+#define RATE_CONTROL_POLL_MS 20       /* ms - how often the rate control thread checks its next step */
 #define RATE_TOLERANCE 0.15           /* allowed difference between measured and expected rate */
 
 /*
  * Runs the four steps. cleanup() always runs, so a failed setup or test still releases the clock.
  */
-void AVClockSession::execute()
+void AVClockTest::execute()
 {
     UT_LOG_INFO("[AVClock %d] %s (%s) starting", mClockId.value, mScenario.name.c_str(),
                 mSecure ? "secure" : "non-secure");
@@ -47,7 +49,7 @@ void AVClockSession::execute()
  * Opens the clock, sets the mode and rate (READY state only), starts the clock and checks it is
  * unprimed: no source runs yet, so getCurrentClockTime() must return null.
  */
-bool AVClockSession::setup()
+bool AVClockTest::setup()
 {
     AVCLOCK_OPEN_SUCCESS(mClock, mClockControlListener, mClockController, true);
     if (mClockController == nullptr)
@@ -83,22 +85,26 @@ bool AVClockSession::setup()
  * Starts one thread per selected source and the sampler thread, waits for the sources to finish
  * and then stops the sampler.
  */
-void AVClockSession::runTest()
+void AVClockTest::runTest()
 {
     mStopSampler = false;
-    mSamplerThread = std::thread(&AVClockSession::runSampler, this);
+    mSamplerThread = std::thread(&AVClockTest::runSampler, this);
+    if (mScenario.pauseAfterMs >= 0)
+    {
+        mRateThread = std::thread(&AVClockTest::runRateControl, this);
+    }
 
     if (mScenario.useAudio)
     {
-        mAudioThread = std::thread(&AVClockSession::runAudioPath, this);
+        mAudioThread = std::thread(&AVClockTest::runAudioPath, this);
     }
     if (mScenario.useVideo)
     {
-        mVideoThread = std::thread(&AVClockSession::runVideoPath, this);
+        mVideoThread = std::thread(&AVClockTest::runVideoPath, this);
     }
     if (mScenario.usePcr)
     {
-        mPcrThread = std::thread(&AVClockSession::runPcrFeeder, this);
+        mPcrThread = std::thread(&AVClockTest::runPcrFeeder, this);
     }
 
     for (std::thread* source : {&mAudioThread, &mVideoThread, &mPcrThread})
@@ -111,9 +117,12 @@ void AVClockSession::runTest()
     mSourcesEndNs = getMonotonicRawNs();
 
     mStopSampler = true;
-    if (mSamplerThread.joinable())
+    for (std::thread* worker : {&mSamplerThread, &mRateThread})
     {
-        mSamplerThread.join();
+        if (worker->joinable())
+        {
+            worker->join();
+        }
     }
 }
 
@@ -121,9 +130,10 @@ void AVClockSession::runTest()
  * Checks the clock readings taken during the test:
  *  - onPrimed() came exactly once
  *  - once primed, the clock never returns to null and never goes backwards
- *  - the clock runs at the expected rate (requested rate, or 1.0 in PCR mode)
+ *  - the clock runs at the expected rate in every rate segment (requested rate, 0.0 while paused,
+ *    1.0 in PCR mode)
  */
-void AVClockSession::validate()
+void AVClockTest::validate()
 {
     const size_t primedEventCount = mClockControlListener->getPrimedEventCount();
     UT_LOG_INFO("[AVClock %d] onPrimed received %zu time(s), %zu clock samples",
@@ -153,45 +163,56 @@ void AVClockSession::validate()
         }
     }
 
-    /*
-     * Playback rate: clock change / real time change, measured after the clock settled and only while
-     * the sources were still running (a clock driven by a source may stop when the source ends).
-     */
-    const int64_t windowStartNs = mSamples[firstPrimed].monotonicRawNs + RATE_SETTLE_TIME_MS * 1000000LL;
-    size_t first = firstPrimed;
+    /* Playback rate of each segment: from priming, then from each rate change made while primed */
+    std::vector<AVClockRateSegment> segments = {{mSamples[firstPrimed].monotonicRawNs, expectedRate()}};
+    segments.insert(segments.end(), mRateSegments.begin(), mRateSegments.end());
+    for (size_t i = 0; i < segments.size(); i++)
+    {
+        const int64_t endNs = (i + 1 < segments.size()) ? segments[i + 1].startNs : mSourcesEndNs;
+        validateRate(segments[i], endNs);
+    }
+}
+
+/*
+ * Checks one rate segment: clock change / real time change, measured after the rate settled and only
+ * while the sources were still running (a clock driven by a source may stop when the source ends).
+ */
+void AVClockTest::validateRate(const AVClockRateSegment& segment, int64_t endNs)
+{
+    const int64_t windowStartNs = segment.startNs + RATE_SETTLE_TIME_MS * 1000000LL;
+    const int64_t minWindowNs = ((segment.rate == 0.0) ? MIN_PAUSE_WINDOW_MS : MIN_RATE_WINDOW_MS) * 1000000LL;
+    size_t first = 0;
     while (first < mSamples.size() && mSamples[first].monotonicRawNs < windowStartNs)
     {
         first++;
     }
     size_t last = first;
-    for (size_t i = first; i < mSamples.size() && mSamples[i].monotonicRawNs <= mSourcesEndNs; i++)
+    for (size_t i = first; i < mSamples.size() && mSamples[i].monotonicRawNs <= endNs; i++)
     {
         last = i;
     }
-    if (first >= mSamples.size() ||
-        (mSamples[last].monotonicRawNs - mSamples[first].monotonicRawNs) < MIN_RATE_WINDOW_MS * 1000000LL)
+    if (first >= mSamples.size() || (mSamples[last].monotonicRawNs - mSamples[first].monotonicRawNs) < minWindowNs)
     {
-        UT_LOG_WARNING("[AVClock %d] Sources ran less than %d ms after priming; rate not checked",
-                       mClockId.value, MIN_RATE_WINDOW_MS);
+        UT_LOG_WARNING("[AVClock %d] Window too short to check rate %.2f; not checked", mClockId.value, segment.rate);
         return;
     }
     const double realTimeNs = static_cast<double>(mSamples[last].monotonicRawNs - mSamples[first].monotonicRawNs);
     const double clockTimeNs = static_cast<double>(mSamples[last].clockTimeNs - mSamples[first].clockTimeNs);
     const double measuredRate = clockTimeNs / realTimeNs;
     UT_LOG_INFO("[AVClock %d] Measured rate %.3f over %.1f s (expected %.2f)", mClockId.value,
-                measuredRate, realTimeNs / 1e9, expectedRate());
-    UT_ASSERT_TRUE(std::fabs(measuredRate - expectedRate()) < RATE_TOLERANCE)
-        << "Clock rate " << measuredRate << " does not match the expected rate " << expectedRate();
+                measuredRate, realTimeNs / 1e9, segment.rate);
+    UT_ASSERT_TRUE(std::fabs(measuredRate - segment.rate) < RATE_TOLERANCE)
+        << "Clock rate " << measuredRate << " does not match the expected rate " << segment.rate;
 }
 
 /*
  * Releases everything setup() created. Safe after a partial setup: only what was opened/started
  * is stopped/closed.
  */
-void AVClockSession::cleanup()
+void AVClockTest::cleanup()
 {
     mStopSampler = true;
-    for (std::thread* worker : {&mAudioThread, &mVideoThread, &mPcrThread, &mSamplerThread})
+    for (std::thread* worker : {&mAudioThread, &mVideoThread, &mPcrThread, &mSamplerThread, &mRateThread})
     {
         if (worker->joinable())
         {
@@ -212,7 +233,7 @@ void AVClockSession::cleanup()
 }
 
 /* In PCR mode the clock follows the PCR samples, which are sent at real time (rate 1.0) */
-double AVClockSession::expectedRate() const
+double AVClockTest::expectedRate() const
 {
     return (mScenario.clockMode == avclock::ClockMode::PCR) ? 1.0 : mScenario.playbackRate;
 }
@@ -221,8 +242,10 @@ double AVClockSession::expectedRate() const
  * Audio path (same flow as the audio mixer test): the decoder test runs in its own thread and feeds
  * the sink test, which attaches the sink to this clock and plays the stream until it ends.
  */
-void AVClockSession::runAudioPath()
+void AVClockTest::runAudioPath()
 {
+    std::this_thread::sleep_for(std::chrono::milliseconds(mScenario.audioStartDelayMs));
+
     /* Failures are reported as test failures instead of escaping the worker thread */
     try
     {
@@ -264,8 +287,10 @@ void AVClockSession::runAudioPath()
  * to this clock and plays the stream until it ends. No video plane is mapped, so no first frame
  * rendered is expected (0.23.0).
  */
-void AVClockSession::runVideoPath()
+void AVClockTest::runVideoPath()
 {
+    std::this_thread::sleep_for(std::chrono::milliseconds(mScenario.videoStartDelayMs));
+
     /* Failures are reported as test failures instead of escaping the worker thread */
     try
     {
@@ -311,7 +336,7 @@ void AVClockSession::runVideoPath()
  * PCR feeder: sends each PCR sample at its real-time offset from the first one, with the
  * CLOCK_MONOTONIC_RAW time it was "received" (IAVClockController.notifyPCRSample).
  */
-void AVClockSession::runPcrFeeder()
+void AVClockTest::runPcrFeeder()
 {
     if (mPcrValues.empty())
     {
@@ -330,10 +355,46 @@ void AVClockSession::runPcrFeeder()
 }
 
 /*
+ * Rate control (pause scenarios, as in the IAVClockController rate sequence): pauseAfterMs after the
+ * clock is primed the rate is set to 0.0, and pauseTimeMs later the requested rate is restored so the
+ * sources can play to the end. Each change is recorded as a new rate segment for validate().
+ */
+void AVClockTest::runRateControl()
+{
+    while (!mStopSampler && mClockControlListener->getPrimedEventCount() == 0)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(RATE_CONTROL_POLL_MS));
+    }
+    const auto primedTime = std::chrono::steady_clock::now();
+    struct RateChange
+    {
+        int32_t afterPrimedMs;
+        double rate;
+    };
+    const RateChange changes[] = {{mScenario.pauseAfterMs, 0.0},
+                                  {mScenario.pauseAfterMs + mScenario.pauseTimeMs, mScenario.playbackRate}};
+    for (const auto& change : changes)
+    {
+        const auto changeTime = primedTime + std::chrono::milliseconds(change.afterPrimedMs);
+        while (!mStopSampler && std::chrono::steady_clock::now() < changeTime)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(RATE_CONTROL_POLL_MS));
+        }
+        if (mStopSampler)
+        {
+            return;
+        }
+        AVCLOCK_SET_PLAYBACK_RATE_SUCCESS(mClock, mClockController, change.rate, true);
+        std::lock_guard<std::mutex> lock(mSampleMutex);
+        mRateSegments.push_back({getMonotonicRawNs(), change.rate});
+    }
+}
+
+/*
  * Sampler: reads the clock every SAMPLE_PERIOD_MS until stopped. getCurrentClockTime() is called
  * directly (not through the logging macro) to keep the log small; one summary is logged in validate().
  */
-void AVClockSession::runSampler()
+void AVClockTest::runSampler()
 {
     while (!mStopSampler)
     {
@@ -360,7 +421,7 @@ void AVClockSession::runSampler()
     }
 }
 
-int64_t AVClockSession::getMonotonicRawNs()
+int64_t AVClockTest::getMonotonicRawNs()
 {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC_RAW, &now);

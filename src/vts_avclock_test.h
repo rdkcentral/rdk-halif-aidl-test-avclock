@@ -17,8 +17,8 @@
  *  limitations under the License.
  */
 
-#ifndef __VTS_AVCLOCK_L3_SESSION_H__
-#define __VTS_AVCLOCK_L3_SESSION_H__
+#ifndef __VTS_AVCLOCK_TEST_H__
+#define __VTS_AVCLOCK_TEST_H__
 
 #include <atomic>
 #include <mutex>
@@ -36,8 +36,8 @@
 #include "vts_avclock.h"
 
 /*
- * What one L3 AV clock test runs: the clock mode, which sources take part and the playback rate.
- * Every L3 test only fills this structure; the session does the rest.
+ * What one L3 AV clock test runs: the clock mode, which sources take part, when they start and the
+ * playback rate. Every L3 test only fills this structure; the test class does the rest.
  */
 struct AVClockScenario
 {
@@ -46,7 +46,11 @@ struct AVClockScenario
     bool useAudio = false;
     bool useVideo = false;
     bool usePcr = false;
-    double playbackRate = 1.0;   /* not used in PCR mode (the clock follows the PCR samples) */
+    int32_t audioStartDelayMs = 0;  /* ms - audio path starts this long after the test starts */
+    int32_t videoStartDelayMs = 0;  /* ms - video path starts this long after the test starts */
+    double playbackRate = 1.0;      /* not used in PCR mode (the clock follows the PCR samples) */
+    int32_t pauseAfterMs = -1;      /* ms after priming to pause (rate 0.0); -1 = no pause */
+    int32_t pauseTimeMs = 0;        /* ms - how long the clock stays paused before playbackRate is restored */
 };
 
 /* Resources and stream used by the audio path (decoder -> sink, sink attached to the clock) */
@@ -85,18 +89,25 @@ struct AVClockSample
     int64_t clockTimeNs;     /* valid only when primed */
 };
 
+/* Playback rate in use from startNs (CLOCK_MONOTONIC_RAW) until the next segment starts */
+struct AVClockRateSegment
+{
+    int64_t startNs;
+    double rate;
+};
+
 /*
  * One AV clock session: setup() -> runTest() -> validate() -> cleanup().
  * The session owns the clock (open, mode, rate, start/stop, close); the reused decoder and sink tests
  * only attach their sink to it (isClockInUse = true). Each selected source runs in its own thread and
  * one sampler thread reads the clock while they run.
  */
-class AVClockSession
+class AVClockTest
 {
 public:
-    AVClockSession(const AVClockScenario& scenario, IAVClock::Id clockId, sp<IAVClock> clock,
-                   sp<AVClockControllerListener> clockControlListener, sp<IAVBuffer> AVBufferManager,
-                   IAVBufferHelper* avbufferHelper, bool secure)
+    AVClockTest(const AVClockScenario& scenario, IAVClock::Id clockId, sp<IAVClock> clock,
+                sp<AVClockControllerListener> clockControlListener, sp<IAVBuffer> AVBufferManager,
+                IAVBufferHelper* avbufferHelper, bool secure)
         : mScenario(scenario),
           mClockId(clockId),
           mClock(clock),
@@ -122,6 +133,8 @@ private:
     void runVideoPath();
     void runPcrFeeder();
     void runSampler();
+    void runRateControl();
+    void validateRate(const AVClockRateSegment& segment, int64_t endNs);
     double expectedRate() const;
     static int64_t getMonotonicRawNs();
 
@@ -142,14 +155,16 @@ private:
     std::thread mVideoThread;
     std::thread mPcrThread;
     std::thread mSamplerThread;
+    std::thread mRateThread;
     std::atomic<bool> mStopSampler{false};
 
     std::mutex mSampleMutex;
     std::vector<AVClockSample> mSamples;
     int64_t mSourcesEndNs = 0;  /* when the sources finished; the rate is checked only before it */
+    std::vector<AVClockRateSegment> mRateSegments;  /* rate changes made while primed (pause / resume) */
 
     bool mClockOpened = false;
     bool mClockStarted = false;
 };
 
-#endif // __VTS_AVCLOCK_L3_SESSION_H__
+#endif // __VTS_AVCLOCK_TEST_H__
