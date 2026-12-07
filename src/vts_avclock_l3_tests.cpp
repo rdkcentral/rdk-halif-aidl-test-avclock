@@ -682,8 +682,11 @@ void AVClockPrimeTest::runAudioTest(const AudioConfig& audioCfg,
     if (sinkThread.joinable())
       sinkThread.join();
 
-    if (decodeThread.joinable())
+    if (decodeThread.joinable()) {
       decodeThread.join();
+      /* Pipeline completed: close the decoder session and destroy its pool */
+      decodeTest.closeDecoderSession();
+    }
 
   } catch (...) {
     UT_LOG_ERROR("Exception in runAudioTest");
