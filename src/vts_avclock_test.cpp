@@ -28,6 +28,7 @@
 #define MIN_RATE_WINDOW_MS 2000       /* ms - shortest window used to measure a playing rate */
 #define MIN_PAUSE_WINDOW_MS 1000      /* ms - shortest window used to check that a paused clock does not move */
 #define RATE_CONTROL_POLL_MS 20       /* ms - how often the rate control thread checks its next step */
+#define DECODER_START_TIMEOUT_MS 30000 /* ms - longest wait for the video decoder to start before starting the sink */
 #define RATE_TOLERANCE 0.15           /* allowed difference between measured and expected rate */
 
 /*
@@ -264,11 +265,12 @@ void AVClockTest::runAudioPath()
                                mClockId, mSecure, mAudioPath.streamConfig, isClockInUse, isMixerConnected);
         sinkTest.run();
 
-        /* Wait for the decoder to finish before the test objects go out of scope */
+        /* Wait for the decoder to finish, then close its session (and pool) now that the pipeline is done */
         if (decodeThread.joinable())
         {
             decodeThread.join();
         }
+        decodeTest.closeDecoderSession();
     }
     catch (const std::exception& ex)
     {
@@ -306,6 +308,21 @@ void AVClockTest::runVideoPath()
                                     mVideoPath.decoderEventListener, mAVBufferManager, mSecure,
                                     mVideoPath.streamConfig, mAVbufferHelper, isSinkAttached);
         std::thread decodeThread(&videoDecoderTest::run, &decodeTest);
+
+        /* Start the sink only once the decoder is STARTED: the sink test waits a limited time for the
+           first frame, and decoder start-up can take longer (e.g. several decoders starting together) */
+        const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(DECODER_START_TIMEOUT_MS);
+        videodecoder::State decoderState = videodecoder::State::CLOSED;
+        while (std::chrono::steady_clock::now() < startDeadline)
+        {
+            if (mVideoPath.decoder->getState(&decoderState).isOk() && decoderState == videodecoder::State::STARTED)
+            {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(RATE_CONTROL_POLL_MS));
+        }
+        UT_LOG_INFO("[AVClock %d] Video decoder %d state %s before starting the sink", mClockId.value,
+                    mVideoPath.decoderId.value, videodecoder::toString(decoderState).c_str());
 
         VideoSinkTest sinkTest(mVideoPath.sinkId, mVideoPath.sink, mVideoPath.decoder,
                                mVideoPath.sinkControlListener, mVideoPath.sinkEventListener,

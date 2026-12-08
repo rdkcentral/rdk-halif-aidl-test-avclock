@@ -333,10 +333,30 @@ public:
   }
 
   void TearDown() override {
+    /* Un-register the events registered in SetUp(), so the next run can register them again */
+    for (const auto &entry : mAVClockList) {
+      AVCLOCK_UNREGISTER_EVENT_LISTENER_SUCCESS(std::get<1>(entry), std::get<3>(entry));
+    }
     mAVClockList.clear();
+
+    for (const auto &entry : mAudioDecoderList) {
+      AUDIODECODER_UNREGISTER_EVENT_SUCCESS(std::get<1>(entry), std::get<3>(entry));
+    }
     mAudioDecoderList.clear();
+
+    for (const auto &entry : mVideoDecoderList) {
+      VIDEODECODER_UNREGISTER_EVENT_SUCCESS(std::get<1>(entry), std::get<3>(entry));
+    }
     mVideoDecoderList.clear();
+
+    for (const auto &entry : mAudioSinkList) {
+      AUDIOSINK_UNREGISTER_EVENT_SUCCESS(std::get<1>(entry), std::get<3>(entry));
+    }
     mAudioSinkList.clear();
+
+    for (const auto &entry : mVideoSinkList) {
+      VIDEOSINK_UNREGISTER_EVENT_SUCCESS(std::get<1>(entry), std::get<3>(entry));
+    }
     mVideoSinkList.clear();
 
     /* rdk-halif-aidl 0.23.0: release the AV Buffer helper instance taken in SetUp() (null if SetUp() failed early) */
@@ -572,7 +592,7 @@ static void runAVClockScenario(const AVClockScenario& scenario, bool concurrent)
 }
 
 #define SOURCE_START_DELAY_MS 1000    /* ms - delay of the second source in the "...Before..." scenarios */
-#define PAUSE_AFTER_MS 2000           /* ms - pause this long after the clock is primed */
+#define PAUSE_AFTER_MS 3000           /* ms - pause this long after the clock is primed (leaves a 2 s window to check the rate before the pause) */
 #define PAUSE_TIME_MS 1500            /* ms - stay paused this long, then resume (kept short so the sources do not time out) */
 
 /*
