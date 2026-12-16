@@ -696,19 +696,27 @@ void AVClockPrimeTest::runAudioTest(const AudioConfig& audioCfg,
 
 // Video Test: create the decoder test and read the stream. Reading a large stream takes seconds,
 // so it is done before the prime timers start (in validateClockTime() and the sink frame wait).
+// Any failure, including an exception, returns nullptr so the caller records the test failure.
 std::unique_ptr<videoDecoderTest> AVClockPrimeTest::prepareVideoTest(const VideoConfig& videoCfg) {
-  bool isVideoSinkAttached = (videoCfg.sinkHandle != nullptr);
+  try {
+    bool isVideoSinkAttached = (videoCfg.sinkHandle != nullptr);
 
-  UT_LOG_INFO("Preparing video frames before starting the prime timers");
-  auto decodeTest = std::make_unique<videoDecoderTest>(
-      videoCfg.decId, videoCfg.decHandle, videoCfg.decCtrlListener,
-      videoCfg.decEventListener, mBufferManager, videoCfg.secureDecode,
-      videoCfg.decTestConfig, mBufferHelper, isVideoSinkAttached);
-  if (!decodeTest->prepareFrames()) {
-    UT_LOG_ERROR("Failed to prepare video frames for decoding");
-    return nullptr;
+    UT_LOG_INFO("Preparing video frames before starting the prime timers");
+    auto decodeTest = std::make_unique<videoDecoderTest>(
+        videoCfg.decId, videoCfg.decHandle, videoCfg.decCtrlListener,
+        videoCfg.decEventListener, mBufferManager, videoCfg.secureDecode,
+        videoCfg.decTestConfig, mBufferHelper, isVideoSinkAttached);
+    if (!decodeTest->prepareFrames()) {
+      UT_LOG_ERROR("Failed to prepare video frames for decoding");
+      return nullptr;
+    }
+    return decodeTest;
+  } catch (const std::exception &ex) {
+    UT_LOG_ERROR("Exception while preparing video frames: %s", ex.what());
+  } catch (...) {
+    UT_LOG_ERROR("Unknown exception while preparing video frames");
   }
-  return decodeTest;
+  return nullptr;
 }
 
 void AVClockPrimeTest::runVideoTest(const VideoConfig& videoCfg,
@@ -1081,11 +1089,10 @@ void runAudioClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
   }
 }
 
-void runVideoClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
-                       const videoDecoderTestConfiguration_t& sinkTestConfig,
-                       bool isSecure,
-                       bool isConcurrentMode, contentprimetype primetype,
-                       sp<IAVClockController> &avClockController) {
+// Select the video decoder and sink for this clock. Returns nullopt when the video case cannot run.
+static std::optional<VideoConfig> buildVideoClockConfig(std::shared_ptr<AVClockPrimeTest> clockTest,
+                                                        const videoDecoderTestConfiguration_t& sinkTestConfig,
+                                                        bool isSecure, bool isConcurrentMode) {
   try {
     std::optional<VideoConfig> mVideoList;
 
@@ -1094,7 +1101,7 @@ void runVideoClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
 
     if (videoDecoderList.empty() || videoSinkList.empty()) {
       UT_LOG_WARNING("Video Decoder or Sink list empty. Skipping test.");
-      return;
+      return std::nullopt;
     }
 
     if (isConcurrentMode) {
@@ -1132,7 +1139,7 @@ void runVideoClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
         UT_LOG_WARNING(
             "Concurrent mode: Decoder or Sink not found for clockId %d",
             clockTest->getClockId());
-        return;
+        return std::nullopt;
       }
     } else {
       // Sequential Mode: Use first decoder and sink
@@ -1165,18 +1172,31 @@ void runVideoClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
         if(isSecure && !(mVideoList->decCaps->supportsSecure))
         {
           UT_LOG_WARNING("Video Decoder don't support Secure \n");
-          return;
+          return std::nullopt;
         }
+    }
+    return mVideoList;
+  } catch (const std::exception &ex) {
+    UT_LOG_ERROR("Exception in buildVideoClockConfig: %s", ex.what());
+  }
+  return std::nullopt;
+}
+
+// decodeTest: frames already read by runVideoPrimeTest() before the start barrier, or nullptr when the
+// platform profile excludes the decoder or sink. Clock validation runs in both cases, so a case that
+// needs video to prime still fails when there is no video.
+void runVideoClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
+                       const std::optional<VideoConfig>& mVideoList,
+                       videoDecoderTest* decodeTest, bool isPrepareFailed,
+                       contentprimetype primetype,
+                       sp<IAVClockController> &avClockController) {
+  try {
+    if (isPrepareFailed) {
+      UT_ASSERT_TRUE(false) << "Failed to prepare video frames";
+      return;
     }
 
     if (mVideoList) {
-      /* Read the stream first, so the prime and sink timers below start only when decoding can begin */
-      std::unique_ptr<videoDecoderTest> decodeTest = clockTest->prepareVideoTest(*mVideoList);
-      UT_ASSERT_TRUE(decodeTest != nullptr) << "Failed to prepare video frames";
-      if (decodeTest == nullptr) {
-        return;
-      }
-
       UT_LOG_INFO("Prime Video Thread about to start");
 
       sp<IAVClock> clockHandle = clockTest->getClockHandle();
@@ -1190,10 +1210,16 @@ void runVideoClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
             clockTest->validateClockTime(clockTest, clockHandle, avClockController,
                                          playbackRate, primetype, clockControllerListener, threadtype::video);
           });
-      std::thread primeVideoThread(
-          [clockTest, videoCfg = *mVideoList, avClockController, &decodeTest]() mutable {
-            clockTest->runVideoTest(videoCfg, avClockController, *decodeTest);
-          });
+      std::thread primeVideoThread;
+      if (decodeTest != nullptr) {
+        primeVideoThread = std::thread(
+            [clockTest, videoCfg = *mVideoList, avClockController, decodeTest]() mutable {
+              clockTest->runVideoTest(videoCfg, avClockController, *decodeTest);
+            });
+      } else {
+        UT_LOG_WARNING("Video decoder %d or sink %d not in the platform profile: no video decode, clock validation still runs",
+                       mVideoList->decId.value, mVideoList->sinkId.value);
+      }
 
       if (validatepts.joinable()) {
         validatepts.join();
@@ -1372,11 +1398,22 @@ void runVideoPrimeTest(std::shared_ptr<AVClockPrimeTest> clockTest,
   for (size_t i = 0; i < sinkConfigs.size(); ++i) {
     auto &sinkConfig = sinkConfigs[i];
 
+    /* Before the start barrier: select the decoder/sink and read the stream, so the file read is outside
+     * every prime wait (including another stream waiting for video to prime). Read only when the platform
+     * profile has both the decoder and the sink; otherwise video is not run but clock validation still is. */
+    std::optional<VideoConfig> videoCfg =
+        buildVideoClockConfig(clockTest, sinkConfig, isSecureMode, isConcurrentMode);
+    std::unique_ptr<videoDecoderTest> decodeTest;
+    bool isPrepareFailed = false;
+    if (videoCfg && isClkVideoSinkUsable(videoCfg->sinkId) && isClkVideoDecoderUsable(videoCfg->decId)) {
+      decodeTest = clockTest->prepareVideoTest(*videoCfg);
+      isPrepareFailed = (decodeTest == nullptr);
+    }
+
     phaseSynchronizer->beginConfiguration(threadtype::video, primetype);
-    std::thread videoclockthread([&, sinkConfig] {
-      runVideoClockTest(clockTest, sinkConfig, isSecureMode,
-                        isConcurrentMode, primetype,
-                        clockController);
+    std::thread videoclockthread([&] {
+      runVideoClockTest(clockTest, videoCfg, decodeTest.get(), isPrepareFailed,
+                        primetype, clockController);
     });
 
     // Join immediately after starting
