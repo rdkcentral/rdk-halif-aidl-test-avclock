@@ -52,6 +52,24 @@ void AVClockTest::execute()
  */
 bool AVClockTest::setup()
 {
+    /* Read the video stream first: a large stream takes seconds to read, which must not delay the
+       video source once the clock is running */
+    if (mScenario.useVideo)
+    {
+        bool isSinkAttached = true;
+        mVideoDecodeTest = std::make_unique<videoDecoderTest>(mVideoPath.decoderId, mVideoPath.decoder,
+                                                              mVideoPath.decoderControlListener,
+                                                              mVideoPath.decoderEventListener, mAVBufferManager,
+                                                              mSecure, mVideoPath.streamConfig, mAVbufferHelper,
+                                                              isSinkAttached);
+        if (!mVideoDecodeTest->prepareFrames())
+        {
+            UT_LOG_ERROR("[AVClock %d] Failed to read the video stream", mClockId.value);
+            UT_ASSERT_TRUE(false);
+            return false;
+        }
+    }
+
     AVCLOCK_OPEN_SUCCESS(mClock, mClockControlListener, mClockController, true);
     if (mClockController == nullptr)
     {
@@ -231,6 +249,7 @@ void AVClockTest::cleanup()
         mClockOpened = false;
     }
     mClockController.clear();
+    mVideoDecodeTest.reset();
 }
 
 /* In PCR mode the clock follows the PCR samples, which are sent at real time (rate 1.0) */
@@ -296,7 +315,6 @@ void AVClockTest::runVideoPath()
     /* Failures are reported as test failures instead of escaping the worker thread */
     try
     {
-        bool isSinkAttached = true;
         bool isClockInUse = true;    /* the session owns the clock; the sink only attaches to it */
         bool isPlaneMapped = false;
 
@@ -304,9 +322,8 @@ void AVClockTest::runVideoPath()
         mVideoPath.decoderControlListener->resetQueues();
         mVideoPath.decoderEventListener->resetQueues();
 
-        videoDecoderTest decodeTest(mVideoPath.decoderId, mVideoPath.decoder, mVideoPath.decoderControlListener,
-                                    mVideoPath.decoderEventListener, mAVBufferManager, mSecure,
-                                    mVideoPath.streamConfig, mAVbufferHelper, isSinkAttached);
+        /* Frames were read in setup() */
+        videoDecoderTest& decodeTest = *mVideoDecodeTest;
         std::thread decodeThread(&videoDecoderTest::run, &decodeTest);
 
         /* Start the sink only once the decoder is STARTED: the sink test waits a limited time for the

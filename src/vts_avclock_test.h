@@ -21,6 +21,7 @@
 #define __VTS_AVCLOCK_TEST_H__
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -149,6 +150,7 @@ private:
 
     AVClockAudioPath mAudioPath;
     AVClockVideoPath mVideoPath;
+    std::unique_ptr<videoDecoderTest> mVideoDecodeTest;  /* stream read in setup(), before the clock starts */
     std::vector<int64_t> mPcrValues;
 
     std::thread mAudioThread;
