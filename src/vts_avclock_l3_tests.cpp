@@ -812,10 +812,11 @@ PrimePhaseSynchronizer::PrimePhaseSynchronizer(
 }
 
 void PrimePhaseSynchronizer::beginConfiguration(
-    threadtype streamType, contentprimetype primetype) {
-  UT_LOG_INFO("Prime phase begin requested: stream=%s primetype=%s",
-              primeStreamName(streamType), primeTypeName(primetype));
-  arriveAtStart(false, streamType);
+    threadtype streamType, contentprimetype primetype, bool isAvailable) {
+  UT_LOG_INFO("Prime phase begin requested: stream=%s primetype=%s available=%s",
+              primeStreamName(streamType), primeTypeName(primetype),
+              isAvailable ? "true" : "false");
+  arriveAtStart(false, streamType, isAvailable);
   UT_LOG_INFO("Prime phase start barrier released: stream=%s primetype=%s",
               primeStreamName(streamType), primeTypeName(primetype));
 
@@ -875,6 +876,7 @@ void PrimePhaseSynchronizer::finishConfiguration() {
     AVCLOCK_STOP_SUCCESS(mClockHandle, mClockController, true);
     AVCLOCK_START_SUCCESS(mClockHandle, mClockController, true);
     mFinishArrivals = 0;
+    mAudioUnavailable = mVideoUnavailable = mPcrUnavailable = false;
     ++mFinishGeneration;
     UT_LOG_INFO("Prime phase clock restarted: completedGeneration=%zu nextGeneration=%zu",
                 generation, mFinishGeneration);
@@ -894,7 +896,7 @@ void PrimePhaseSynchronizer::finishConfiguration() {
 }
 
 void PrimePhaseSynchronizer::arriveAtStart(bool isDropping,
-                                           threadtype streamType) {
+                                           threadtype streamType, bool isAvailable) {
   std::unique_lock<std::mutex> lock(mMutex);
   const size_t generation = mStartGeneration;
 
@@ -911,6 +913,16 @@ void PrimePhaseSynchronizer::arriveAtStart(bool isDropping,
     }
   } else {
     mPhaseHasWork = true;
+    if (!isAvailable) {
+      /* joins this phase but cannot prime: a follower must not wait for it */
+      if (streamType == threadtype::audio) {
+        mAudioUnavailable = true;
+      } else if (streamType == threadtype::video) {
+        mVideoUnavailable = true;
+      } else {
+        mPcrUnavailable = true;
+      }
+    }
   }
 
   UT_LOG_INFO("Prime phase start arrival: generation=%zu stream=%s dropping=%s arrivals=%zu participants=%zu pendingDrops=%zu",
@@ -950,12 +962,12 @@ void PrimePhaseSynchronizer::arriveAtStart(bool isDropping,
 bool PrimePhaseSynchronizer::isStreamActive(threadtype streamType) {
   std::lock_guard<std::mutex> lock(mMutex);
   if (streamType == threadtype::audio) {
-    return mAudioActive;
+    return mAudioActive && !mAudioUnavailable;
   }
   if (streamType == threadtype::video) {
-    return mVideoActive;
+    return mVideoActive && !mVideoUnavailable;
   }
-  return mPcrActive;
+  return mPcrActive && !mPcrUnavailable;
 }
 
 void runAudioClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
@@ -1183,19 +1195,14 @@ static std::optional<VideoConfig> buildVideoClockConfig(std::shared_ptr<AVClockP
 }
 
 // decodeTest: frames already read by runVideoPrimeTest() before the start barrier, or nullptr when the
-// platform profile excludes the decoder or sink. Clock validation runs in both cases, so a case that
+// platform profile excludes the decoder or sink (a read failure is reported by runVideoPrimeTest()). Clock validation runs in both cases, so a case that
 // needs video to prime still fails when there is no video.
 void runVideoClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
                        const std::optional<VideoConfig>& mVideoList,
-                       videoDecoderTest* decodeTest, bool isPrepareFailed,
+                       videoDecoderTest* decodeTest,
                        contentprimetype primetype,
                        sp<IAVClockController> &avClockController) {
   try {
-    if (isPrepareFailed) {
-      UT_ASSERT_TRUE(false) << "Failed to prepare video frames";
-      return;
-    }
-
     if (mVideoList) {
       UT_LOG_INFO("Prime Video Thread about to start");
 
@@ -1410,9 +1417,18 @@ void runVideoPrimeTest(std::shared_ptr<AVClockPrimeTest> clockTest,
       isPrepareFailed = (decodeTest == nullptr);
     }
 
+    if (isPrepareFailed) {
+      /* Report it here, before the barrier, and join the phase as unavailable: a stream waiting for video
+       * to prime then does not wait 5 s and fail a second time. Both still reach the finish barrier. */
+      UT_ASSERT_TRUE(false) << "Failed to prepare video frames";
+      phaseSynchronizer->beginConfiguration(threadtype::video, primetype, false);
+      phaseSynchronizer->finishConfiguration();
+      continue;
+    }
+
     phaseSynchronizer->beginConfiguration(threadtype::video, primetype);
     std::thread videoclockthread([&] {
-      runVideoClockTest(clockTest, videoCfg, decodeTest.get(), isPrepareFailed,
+      runVideoClockTest(clockTest, videoCfg, decodeTest.get(),
                         primetype, clockController);
     });
 

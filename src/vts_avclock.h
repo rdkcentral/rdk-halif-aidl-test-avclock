@@ -343,12 +343,14 @@ public:
                            sp<AVClockControllerListener> controlListener,
                            size_t participantCount);
 
-    void beginConfiguration(threadtype streamType, contentprimetype primetype);
+    // isAvailable = false: the stream joins this phase but cannot prime (e.g. its frames failed to load),
+    // so a follower does not wait for it. Both still reach the finish barrier.
+    void beginConfiguration(threadtype streamType, contentprimetype primetype, bool isAvailable = true);
     void drop(threadtype streamType);
     void finishConfiguration();
 
 private:
-    void arriveAtStart(bool isDropping, threadtype streamType);
+    void arriveAtStart(bool isDropping, threadtype streamType, bool isAvailable = true);
     bool isStreamActive(threadtype streamType);
 
     sp<IAVClock> mClockHandle;
@@ -366,6 +368,10 @@ private:
     bool mAudioActive = true;
     bool mVideoActive = true;
     bool mPcrActive = true;
+    // Unavailable for the current phase only; cleared when the finish barrier releases
+    bool mAudioUnavailable = false;
+    bool mVideoUnavailable = false;
+    bool mPcrUnavailable = false;
 };
 
 class AVClockEventListener : public BnAVClockEventListener {
