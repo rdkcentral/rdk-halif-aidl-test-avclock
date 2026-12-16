@@ -1072,7 +1072,10 @@ public:
 
     void validateClockTime(std::shared_ptr<AVClockPrimeTest>& clockTest, sp<IAVClock> clockHandle, sp<IAVClockController>& avClockController, double playbackrate, contentprimetype primetype, sp<AVClockControllerListener>& clockControlListener, threadtype threadType);
     void runAudioTest(const AudioConfig& audioCfg, sp<IAVClockController> &avClockController);
-    void runVideoTest(const VideoConfig& videoCfg, sp<IAVClockController> &avClockController);
+    // Create the video decoder test and read the stream; done before the prime timers start
+    std::unique_ptr<videoDecoderTest> prepareVideoTest(const VideoConfig& videoCfg);
+    void runVideoTest(const VideoConfig& videoCfg, sp<IAVClockController> &avClockController,
+                      videoDecoderTest& decodeTest);
     void runPcrTest(const PcrConfig& pcrCfg, sp<IAVClockController> &avClockController);
     android::sp<com::rdk::hal::avclock::IAVClockController> setupAndStartClock();
     void shutdownClock(android::sp<com::rdk::hal::avclock::IAVClockController> clockcontroller);

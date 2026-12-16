@@ -682,8 +682,11 @@ void AVClockPrimeTest::runAudioTest(const AudioConfig& audioCfg,
     if (sinkThread.joinable())
       sinkThread.join();
 
-    if (decodeThread.joinable())
+    if (decodeThread.joinable()) {
       decodeThread.join();
+      /* Pipeline completed: close the decoder session and destroy its pool */
+      decodeTest.closeDecoderSession();
+    }
 
   } catch (...) {
     UT_LOG_ERROR("Exception in runAudioTest");
@@ -691,9 +694,26 @@ void AVClockPrimeTest::runAudioTest(const AudioConfig& audioCfg,
   }
 }
 
-// Video Test
+// Video Test: create the decoder test and read the stream. Reading a large stream takes seconds,
+// so it is done before the prime timers start (in validateClockTime() and the sink frame wait).
+std::unique_ptr<videoDecoderTest> AVClockPrimeTest::prepareVideoTest(const VideoConfig& videoCfg) {
+  bool isVideoSinkAttached = (videoCfg.sinkHandle != nullptr);
+
+  UT_LOG_INFO("Preparing video frames before starting the prime timers");
+  auto decodeTest = std::make_unique<videoDecoderTest>(
+      videoCfg.decId, videoCfg.decHandle, videoCfg.decCtrlListener,
+      videoCfg.decEventListener, mBufferManager, videoCfg.secureDecode,
+      videoCfg.decTestConfig, mBufferHelper, isVideoSinkAttached);
+  if (!decodeTest->prepareFrames()) {
+    UT_LOG_ERROR("Failed to prepare video frames for decoding");
+    return nullptr;
+  }
+  return decodeTest;
+}
+
 void AVClockPrimeTest::runVideoTest(const VideoConfig& videoCfg,
-                                    sp<IAVClockController> &avClockController) {
+                                    sp<IAVClockController> &avClockController,
+                                    videoDecoderTest& decodeTest) {
   try {
     UT_LOG_INFO("%s", __FUNCTION__);
 
@@ -703,7 +723,6 @@ void AVClockPrimeTest::runVideoTest(const VideoConfig& videoCfg,
     if (!isClkVideoDecoderUsable(videoCfg.decId))
     return;
 
-    bool isVideoSinkAttached = (videoCfg.sinkHandle != nullptr);
     bool isClockInUse = true;
 
     UT_LOG_INFO("Resetting video decoder listener state for the next prime phase");
@@ -711,10 +730,6 @@ void AVClockPrimeTest::runVideoTest(const VideoConfig& videoCfg,
     videoCfg.decEventListener->resetQueues();
 
     UT_LOG_INFO("VideoDecoder Thread about to start");
-    videoDecoderTest decodeTest(
-        videoCfg.decId, videoCfg.decHandle, videoCfg.decCtrlListener,
-        videoCfg.decEventListener, mBufferManager, videoCfg.secureDecode,
-        videoCfg.decTestConfig, mBufferHelper, isVideoSinkAttached);
     std::thread decodeThread(&videoDecoderTest::run, &decodeTest);
 
     UT_LOG_INFO("VideoSink Thread about to start");
@@ -1155,6 +1170,13 @@ void runVideoClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
     }
 
     if (mVideoList) {
+      /* Read the stream first, so the prime and sink timers below start only when decoding can begin */
+      std::unique_ptr<videoDecoderTest> decodeTest = clockTest->prepareVideoTest(*mVideoList);
+      UT_ASSERT_TRUE(decodeTest != nullptr) << "Failed to prepare video frames";
+      if (decodeTest == nullptr) {
+        return;
+      }
+
       UT_LOG_INFO("Prime Video Thread about to start");
 
       sp<IAVClock> clockHandle = clockTest->getClockHandle();
@@ -1169,8 +1191,8 @@ void runVideoClockTest(std::shared_ptr<AVClockPrimeTest> clockTest,
                                          playbackRate, primetype, clockControllerListener, threadtype::video);
           });
       std::thread primeVideoThread(
-          [clockTest, videoCfg = *mVideoList, avClockController]() mutable {
-            clockTest->runVideoTest(videoCfg, avClockController);
+          [clockTest, videoCfg = *mVideoList, avClockController, &decodeTest]() mutable {
+            clockTest->runVideoTest(videoCfg, avClockController, *decodeTest);
           });
 
       if (validatepts.joinable()) {
