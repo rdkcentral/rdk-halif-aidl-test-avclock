@@ -343,12 +343,14 @@ public:
                            sp<AVClockControllerListener> controlListener,
                            size_t participantCount);
 
-    void beginConfiguration(threadtype streamType, contentprimetype primetype);
+    // isAvailable = false: the stream joins this phase but cannot prime (e.g. its frames failed to load),
+    // so a follower does not wait for it. Both still reach the finish barrier.
+    void beginConfiguration(threadtype streamType, contentprimetype primetype, bool isAvailable = true);
     void drop(threadtype streamType);
     void finishConfiguration();
 
 private:
-    void arriveAtStart(bool isDropping, threadtype streamType);
+    void arriveAtStart(bool isDropping, threadtype streamType, bool isAvailable = true);
     bool isStreamActive(threadtype streamType);
 
     sp<IAVClock> mClockHandle;
@@ -366,6 +368,10 @@ private:
     bool mAudioActive = true;
     bool mVideoActive = true;
     bool mPcrActive = true;
+    // Unavailable for the current phase only; cleared when the finish barrier releases
+    bool mAudioUnavailable = false;
+    bool mVideoUnavailable = false;
+    bool mPcrUnavailable = false;
 };
 
 class AVClockEventListener : public BnAVClockEventListener {
@@ -1072,7 +1078,10 @@ public:
 
     void validateClockTime(std::shared_ptr<AVClockPrimeTest>& clockTest, sp<IAVClock> clockHandle, sp<IAVClockController>& avClockController, double playbackrate, contentprimetype primetype, sp<AVClockControllerListener>& clockControlListener, threadtype threadType);
     void runAudioTest(const AudioConfig& audioCfg, sp<IAVClockController> &avClockController);
-    void runVideoTest(const VideoConfig& videoCfg, sp<IAVClockController> &avClockController);
+    // Create the video decoder test and read the stream; done before the prime timers start
+    std::unique_ptr<videoDecoderTest> prepareVideoTest(const VideoConfig& videoCfg);
+    void runVideoTest(const VideoConfig& videoCfg, sp<IAVClockController> &avClockController,
+                      videoDecoderTest& decodeTest);
     void runPcrTest(const PcrConfig& pcrCfg, sp<IAVClockController> &avClockController);
     android::sp<com::rdk::hal::avclock::IAVClockController> setupAndStartClock();
     void shutdownClock(android::sp<com::rdk::hal::avclock::IAVClockController> clockcontroller);
