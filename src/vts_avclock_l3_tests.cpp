@@ -676,7 +676,6 @@ void AVClockPrimeTest::runAudioTest(const AudioConfig& audioCfg,
         audioCfg.sinkEventListener, audioCfg.decCtrlListener, mBufferManager,
         audioCfg.decId, mClockId, audioCfg.secureDecode,
         audioCfg.testConfig, isClockInUse, isMixerConnected);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
     std::thread sinkThread(&AudioSinkTest::run, &sinkTest);
 
     if (sinkThread.joinable())
@@ -747,7 +746,6 @@ void AVClockPrimeTest::runVideoTest(const VideoConfig& videoCfg,
                  videoCfg.decCtrlListener, mBufferManager,
                  videoCfg.decId, mClockId, videoCfg.sinkTestConfig, isClockInUse,
                  false /* isPlaneMapped: no video plane mapped, so no first frame rendered (rdk-halif-aidl 0.23.0) */);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
     // rdk-halif-aidl 0.23.0: the sink reads the vendor-selected mode on the first decoded frame
     std::thread sinkThread(&VideoSinkTest::run, &sinkTest);
 
