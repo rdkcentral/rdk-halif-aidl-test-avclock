@@ -173,67 +173,32 @@ columns 1
 
 ### Test Cases
 
-The table below summarizes the L3 test cases executed using various audio stream formats and configurations. These tests are also executed in a multi-process environment:
+Each scenario runs as two tests: `AVClock_Sequential_<Scenario>` (one AV Clock instance at a time) and `AVClock_Concurrent_<Scenario>` (all AV Clock instances at the same time, each with its own decoders and sinks; skipped when fewer than two can run). Each test runs non-secure and then secure (secure is skipped when no decoder supports it, and for PCR). Decoders and sinks are only used when the platform profile lists them.
 
-|#|Test|Secure|Auto|PCR|AudioMaster|VideoMaster|AudioOnly|VideoOnly|AudioBeforeVideo|VideoBeforeAudio|PlayBackRate|Concurrency|
-|-|----|------|----|---|-----------|-----------|---------|---------|----------------|----------------|------------|-----------|
-|1|PrimeClock_Sequential_NonSecure_AutoAudioOnly|✘|✔|✘|✘|✘|✔|✘|✘|✘|✘|✘|
-|2|PrimeClock_Sequential_NonSecure_AutoVideoOnly|✘|✔|✘|✘|✘|✘|✔|✘|✘|✘|✘|
-|3|PrimeClock_Sequential_NonSecure_AudioMasterAudioOnly|✘|✘|✘|✔|✘|✔|✘|✘|✘|✘|✘|
-|4|PrimeClock_Sequential_NonSecure_VideoMasterVideoOnly|✘|✘|✘|✘|✔|✘|✔|✘|✘|✘|✘|
-|5|PrimeClock_Sequential_NonSecure_AudioMasterVideoOnly|✘|✘|✘|✔|✘|✘|✔|✘|✘|✘|✘|
-|6|PrimeClock_Sequential_NonSecure_VideoMasterAudioOnly|✘|✘|✘|✘|✔|✔|✘|✘|✘|✘|✘|
-|7|PrimeClock_Sequential_NonSecure_PCRMode|✘|✘|✔|✘|✘|✘|✘|✘|✘|✘|✘|
-|8|PrimeClock_Sequential_NonSecure_AutoAudioBeforeVideo|✘|✔|✘|✘|✘|✘|✘|✔|✘|✘|✘|
-|9|PrimeClock_Sequential_NonSecure_AutoVideoBeforeAudio|✘|✔|✘|✘|✘|✘|✘|✘|✔|✘|✘|
-|10|PrimeClock_Sequential_NonSecure_AutoSetAudioPlayRateNormalSpeed|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|11|PrimeClock_Sequential_NonSecure_AutoSetAudioPlayRatePause|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|12|PrimeClock_Sequential_NonSecure_AutoSetAudioPlayRateFastForward|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|13|PrimeClock_Sequential_NonSecure_AutoSetAudioPlayRateNormalSpeed|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|14|PrimeClock_Sequential_NonSecure_AutoSetAudioPlayRatePause|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|15|PrimeClock_Sequential_NonSecure_AutoSetAudioPlayRateFastForward|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|16|PrimeClock_Sequential_Secure_AutoAudioOnly|✔|✔|✘|✘|✘|✔|✘|✘|✘|✘|✘|
-|17|PrimeClock_Sequential_Secure_AutoVideoOnly|✔|✔|✘|✘|✘|✘|✔|✘|✘|✘|✘|
-|18|PrimeClock_Sequential_Secure_AudioMasterAudioOnly|✔|✘|✘|✔|✘|✔|✘|✘|✘|✘|✘|
-|19|PrimeClock_Sequential_Secure_VideoMasterVideoOnly|✔|✘|✘|✘|✔|✘|✔|✘|✘|✘|✘|
-|20|PrimeClock_Sequential_Secure_AudioMasterVideoOnly|✔|✘|✘|✔|✘|✘|✔|✘|✘|✘|✘|
-|21|PrimeClock_Sequential_Secure_VideoMasterAudioOnly|✔|✘|✘|✘|✔|✔|✘|✘|✘|✘|✘|
-|22|PrimeClock_Sequential_Secure_PCRMode|✔|✘|✔|✘|✘|✘|✘|✘|✘|✘|✘|
-|23|PrimeClock_Sequential_Secure_AutoAudioBeforeVideo|✔|✔|✘|✘|✘|✘|✘|✔|✘|✘|✘|
-|24|PrimeClock_Sequential_Secure_AutoVideoBeforeAudio|✔|✔|✘|✘|✘|✘|✘|✘|✔|✘|✘|
-|25|PrimeClock_Sequential_Secure_AutoSetAudioPlayRateNormalSpeed|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|26|PrimeClock_Sequential_Secure_AutoSetAudioPlayRatePause|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|27|PrimeClock_Sequential_Secure_AutoSetAudioPlayRateFastForward|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|28|PrimeClock_Sequential_Secure_AutoSetVideoPlayRateNormalSpeed|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|29|PrimeClock_Sequential_Secure_AutoSetVideoPlayRatePause|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|30|PrimeClock_Sequential_Secure_AutoSetVideoPlayRateFastForward|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✘|
-|31|PrimeClock_Concurrent_NonSecure_AutoAudioOnly|✘|✔|✘|✘|✘|✔|✘|✘|✘|✘|✔|
-|32|PrimeClock_Concurrent_NonSecure_AutoVideoOnly|✘|✔|✘|✘|✘|✘|✔|✘|✘|✘|✔|
-|33|PrimeClock_Concurrent_NonSecure_AudioMasterAudioOnly|✘|✘|✘|✔|✘|✔|✘|✘|✘|✘|✔|
-|34|PrimeClock_Concurrent_NonSecure_VideoMasterVideoOnly|✘|✘|✘|✘|✔|✘|✔|✘|✘|✘|✔|
-|35|PrimeClock_Concurrent_NonSecure_AudioMasterVideoOnly|✘|✘|✘|✔|✘|✘|✔|✘|✘|✘|✔|
-|36|PrimeClock_Concurrent_NonSecure_VideoMasterAudioOnly|✘|✘|✘|✘|✔|✔|✘|✘|✘|✘|✔|
-|37|PrimeClock_Concurrent_NonSecure_PCRMode|✘|✘|✔|✘|✘|✘|✘|✘|✘|✘|✔|
-|38|PrimeClock_Concurrent_NonSecure_AutoAudioBeforeVideo|✘|✔|✘|✘|✘|✘|✘|✔|✘|✘|✔|
-|39|PrimeClock_Concurrent_NonSecure_AutoVideoBeforeAudio|✘|✔|✘|✘|✘|✘|✘|✘|✔|✘|✔|
-|40|PrimeClock_Concurrent_NonSecure_AutoSetAudioPlayRateNormalSpeed|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|41|PrimeClock_Concurrent_NonSecure_AutoSetAudioPlayRatePause|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|42|PrimeClock_Concurrent_NonSecure_AutoSetAudioPlayRateFastForward|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|43|PrimeClock_Concurrent_NonSecure_AutoSetVideoPlayRateNormalSpeed|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|44|PrimeClock_Concurrent_NonSecure_AutoSetVideoPlayRatePause|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|45|PrimeClock_Concurrent_NonSecure_AutoSetVideoPlayRateFastForward|✘|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|46|PrimeClock_Concurrent_Secure_AutoAudioOnly|✔|✔|✘|✘|✘|✔|✘|✘|✘|✘|✔|
-|47|PrimeClock_Concurrent_Secure_AutoVideoOnly|✔|✔|✘|✘|✘|✘|✔|✘|✘|✘|✔|
-|48|PrimeClock_Concurrent_Secure_AudioMasterAudioOnly|✔|✘|✘|✔|✘|✔|✘|✘|✘|✘|✔|
-|49|PrimeClock_Concurrent_Secure_VideoMasterVideoOnly|✔|✘|✘|✘|✔|✘|✔|✘|✘|✘|✔|
-|50|PrimeClock_Concurrent_Secure_AudioMasterVideoOnly|✔|✘|✘|✔|✘|✘|✔|✘|✘|✘|✔|
-|51|PrimeClock_Concurrent_Secure_VideoMasterAudioOnly|✔|✘|✘|✘|✔|✔|✘|✘|✘|✘|✔|
-|52|PrimeClock_Concurrent_Secure_PCRMode|✔|✘|✔|✘|✘|✘|✘|✘|✘|✘|✔|
-|53|PrimeClock_Concurrent_Secure_AutoAudioBeforeVideo|✔|✔|✘|✘|✘|✘|✘|✔|✘|✘|✔|
-|54|PrimeClock_Concurrent_Secure_AutoVideoBeforeAudio|✔|✔|✘|✘|✘|✘|✘|✘|✔|✘|✔|
-|55|PrimeClock_Concurrent_Secure_AutoSetAudioPlayRateNormalSpeed|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|56|PrimeClock_Concurrent_Secure_AutoSetAudioPlayRatePause|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|57|PrimeClock_Concurrent_Secure_AutoSetAudioPlayRateFastForward|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|58|PrimeClock_Concurrent_Secure_AutoSetVideoPlayRateNormalSpeed|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|59|PrimeClock_Concurrent_Secure_AutoSetVideoPlayRatePause|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
-|60|PrimeClock_Concurrent_Secure_AutoSetVideoPlayRateFastForward|✔|✘|✘|✘|✘|✘|✘|✘|✘|✔|✔|
+|#|Scenario|Clock Mode|Sources|Playback Rate|
+|-|--------|----------|-------|-------------|
+|1|AutoAudioOnly|AUTO|Audio|1.0|
+|2|AutoVideoOnly|AUTO|Video|1.0|
+|3|AutoAudioVideo|AUTO|Audio + Video|1.0|
+|4|AutoAudioBeforeVideo|AUTO|Audio, then video 1 s after the clock primed|1.0|
+|5|AutoVideoBeforeAudio|AUTO|Video, then audio 1 s after the clock primed|1.0|
+|6|AudioMasterAudioOnly|AUDIO_MASTER|Audio|1.0|
+|7|AudioMasterAudioVideo|AUDIO_MASTER|Audio + Video|1.0|
+|8|VideoMasterVideoOnly|VIDEO_MASTER|Video|1.0|
+|9|VideoMasterAudioVideo|VIDEO_MASTER|Audio + Video|1.0|
+|10|PCRMode|PCR|PCR samples|- (must be rejected)|
+|11|AutoSetAudioPlayRatePause|AUTO|Audio|1.0, 0.0 for 400 ms 3 s after priming, then 1.0|
+|12|AutoSetAudioPlayRateFastForward|AUTO|Audio|2.0|
+|13|AutoSetVideoPlayRatePause|AUTO|Video|1.0, 0.0 for 400 ms 3 s after priming, then 1.0|
+|14|AutoSetVideoPlayRateFastForward|AUTO|Video|2.0|
+
+"AudioMaster with video only" and "VideoMaster with audio only" are not run: without the master source the clock never primes, so the sinks cannot play.
+
+Checks in every session:
+
+- The clock mode and playback rate read back as set; in PCR mode the playback rate is rejected
+- The clock is unprimed (`getCurrentClockTime()` returns null) after `start()` until a source primes it
+- `onPrimed()` fires exactly once with a valid `ClockTime`, and later readings never go back from it
+- Once primed, the clock never returns to null and never goes backwards
+- The clock runs at the expected rate (measured with `ClockTime.sampleTimestampNs`), never stalls while playing, and does not move while paused
+- The clock reaches the end of stream PTS reported by each sink (audio / video), or keeps moving until the last PCR sample (PCR)
