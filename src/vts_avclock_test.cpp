@@ -288,11 +288,12 @@ void AVClockTest::validate()
     }
 
     /* Playback rate of each segment: from priming, then from each rate change made while primed */
-    std::vector<AVClockRateSegment> segments = {{mSamples[firstPrimed].monotonicRawNs, expectedRate()}};
+    const int64_t primedNs = mSamples[firstPrimed].monotonicRawNs;
+    std::vector<AVClockRateSegment> segments = {{primedNs, primedNs, expectedRate()}};
     segments.insert(segments.end(), mRateSegments.begin(), mRateSegments.end());
     for (size_t i = 0; i < segments.size(); i++)
     {
-        const int64_t endNs = (i + 1 < segments.size()) ? segments[i + 1].startNs : lastMoveNs;
+        const int64_t endNs = (i + 1 < segments.size()) ? segments[i + 1].requestNs : lastMoveNs;
         validateRate(segments[i], endNs);
     }
 }
@@ -576,9 +577,10 @@ void AVClockTest::runRateControl()
         {
             return;
         }
+        const int64_t requestNs = getMonotonicRawNs();
         AVCLOCK_SET_PLAYBACK_RATE_SUCCESS(mClock, mClockController, change.rate, true);
         std::lock_guard<std::mutex> lock(mSampleMutex);
-        mRateSegments.push_back({getMonotonicRawNs(), change.rate});
+        mRateSegments.push_back({requestNs, getMonotonicRawNs(), change.rate});
     }
 }
 

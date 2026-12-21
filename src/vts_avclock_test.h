@@ -91,9 +91,13 @@ struct AVClockSample
     int64_t clockTimeNs;     /* valid only when primed */
 };
 
-/* Playback rate in use from startNs (CLOCK_MONOTONIC_RAW) until the next segment starts */
+/*
+ * Playback rate in use from startNs (CLOCK_MONOTONIC_RAW, after setPlaybackRate() returned) until the next
+ * segment's requestNs (before its setPlaybackRate() call). The rate change itself is in neither segment.
+ */
 struct AVClockRateSegment
 {
+    int64_t requestNs;
     int64_t startNs;
     double rate;
 };
