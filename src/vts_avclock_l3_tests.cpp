@@ -398,84 +398,66 @@ UT_ADD_TEST_TO_GROUP(VTS_L3_AVClock, UT_TESTS_L3)
  * New L3 flow (AVClockTest: setup -> runTest -> validate -> cleanup).
  */
 
+/* The index-th entry of list that passes isUsable, or nullptr */
+template <typename List, typename Predicate>
+static const typename List::value_type* findUsable(const List& list, size_t index, Predicate isUsable)
+{
+    for (const auto& entry : list)
+    {
+        if (isUsable(entry) && index-- == 0)
+            return &entry;
+    }
+    return nullptr;
+}
+
 /*
- * Audio resources for one session: the index-th decoder that supports the stream codec (and secure
- * decode when required) and the index-th sink. Concurrent sessions use different indexes, so they
- * never share a decoder or sink.
+ * Audio resources for one session: the index-th decoder in the platform profile that supports the
+ * stream codec (and secure decode when required) and the index-th sink in the platform profile.
+ * Concurrent sessions use different indexes, so they never share a decoder or sink.
  */
 static bool findAudioPath(const testConfiguration_t& stream, bool secure, size_t index, AVClockAudioPath& path)
 {
-    auto& audioDecoderList = VTS_L3_AVClock::mAudioDecoderList;
-    auto& audioSinkList = VTS_L3_AVClock::mAudioSinkList;
-    if (index >= audioSinkList.size())
+    const auto* decoderEntry = findUsable(VTS_L3_AVClock::mAudioDecoderList, index, [&](const auto& entry) {
+        const auto& [decoderId, decoder, controlListener, eventListener, capabilities] = entry;
+        if (capabilities == nullptr || !isClkDecoderUsable(decoderId) || (secure && !capabilities->supportsSecure))
+            return false;
+        const auto& codecs = capabilities->supportedCodecs;
+        return std::find(codecs.begin(), codecs.end(), stream.codec) != codecs.end();
+    });
+    const auto* sinkEntry = findUsable(VTS_L3_AVClock::mAudioSinkList, index,
+                                       [](const auto& entry) { return isClkSinkUsable(std::get<0>(entry)); });
+    if (decoderEntry == nullptr || sinkEntry == nullptr)
         return false;
 
-    size_t matchingDecoders = 0;
-    for (const auto& [decoderId, decoder, decoderControlListener, decoderEventListener,
-                      decoderCapabilities] : audioDecoderList)
-    {
-        if (decoderCapabilities == nullptr)
-            continue;
-        if (secure && !decoderCapabilities->supportsSecure)
-            continue;
-        if (std::find(decoderCapabilities->supportedCodecs.begin(), decoderCapabilities->supportedCodecs.end(),
-                      stream.codec) == decoderCapabilities->supportedCodecs.end())
-            continue;
-        if (matchingDecoders++ < index)
-            continue;
-
-        const auto& [sinkId, sink, sinkControlListener, sinkEventListener] = audioSinkList[index];
-        path.decoderId = decoderId;
-        path.decoder = decoder;
-        path.decoderControlListener = decoderControlListener;
-        path.decoderEventListener = decoderEventListener;
-        path.sinkId = sinkId;
-        path.sink = sink;
-        path.sinkControlListener = sinkControlListener;
-        path.sinkEventListener = sinkEventListener;
-        path.streamConfig = stream;
-        return true;
-    }
-    return false;
+    std::tie(path.decoderId, path.decoder, path.decoderControlListener, path.decoderEventListener, std::ignore) =
+        *decoderEntry;
+    std::tie(path.sinkId, path.sink, path.sinkControlListener, path.sinkEventListener) = *sinkEntry;
+    path.streamConfig = stream;
+    return true;
 }
 
 /* Video resources for one session, chosen the same way as the audio ones */
 static bool findVideoPath(const videoDecoderTestConfiguration_t& stream, bool secure, size_t index,
                           AVClockVideoPath& path)
 {
-    auto& videoDecoderList = VTS_L3_AVClock::mVideoDecoderList;
-    auto& videoSinkList = VTS_L3_AVClock::mVideoSinkList;
-    if (index >= videoSinkList.size())
+    const auto* decoderEntry = findUsable(VTS_L3_AVClock::mVideoDecoderList, index, [&](const auto& entry) {
+        const auto& [decoderId, decoder, controlListener, eventListener, capabilities] = entry;
+        if (capabilities == nullptr || !isClkVideoDecoderUsable(decoderId) || (secure && !capabilities->supportsSecure))
+            return false;
+        const auto& codecs = capabilities->supportedCodecs;
+        return std::any_of(codecs.begin(), codecs.end(),
+                           [&stream](const auto& codec) { return codec.codec == stream.codec; });
+    });
+    const auto* sinkEntry = findUsable(VTS_L3_AVClock::mVideoSinkList, index,
+                                       [](const auto& entry) { return isClkVideoSinkUsable(std::get<0>(entry)); });
+    if (decoderEntry == nullptr || sinkEntry == nullptr)
         return false;
 
-    size_t matchingDecoders = 0;
-    for (const auto& [decoderId, decoder, decoderControlListener, decoderEventListener,
-                      decoderCapabilities] : videoDecoderList)
-    {
-        if (decoderCapabilities == nullptr)
-            continue;
-        if (secure && !decoderCapabilities->supportsSecure)
-            continue;
-        const auto& codecs = decoderCapabilities->supportedCodecs;
-        if (std::find_if(codecs.begin(), codecs.end(),
-                         [&stream](const auto& codec) { return codec.codec == stream.codec; }) == codecs.end())
-            continue;
-        if (matchingDecoders++ < index)
-            continue;
-
-        const auto& [sinkId, sink, sinkControlListener, sinkEventListener] = videoSinkList[index];
-        path.decoderId = decoderId;
-        path.decoder = decoder;
-        path.decoderControlListener = decoderControlListener;
-        path.decoderEventListener = decoderEventListener;
-        path.sinkId = sinkId;
-        path.sink = sink;
-        path.sinkControlListener = sinkControlListener;
-        path.sinkEventListener = sinkEventListener;
-        path.streamConfig = stream;
-        return true;
-    }
-    return false;
+    std::tie(path.decoderId, path.decoder, path.decoderControlListener, path.decoderEventListener, std::ignore) =
+        *decoderEntry;
+    std::tie(path.sinkId, path.sink, path.sinkControlListener, path.sinkEventListener) = *sinkEntry;
+    path.streamConfig = stream;
+    return true;
 }
 
 /*
@@ -564,8 +546,13 @@ static void runAVClockScenario(const AVClockScenario& scenario, bool concurrent)
                 }
                 sessions.push_back(std::move(session));
             }
-            if (sessions.empty())
+            /* A concurrent run needs at least two clocks, each with its own resources */
+            if (sessions.empty() || (concurrent && sessions.size() < 2))
+            {
+                UT_LOG_WARNING("Skipping %s (%s) run %zu: %zu usable session(s)", scenario.name.c_str(),
+                               secure ? "secure" : "non-secure", run, sessions.size());
                 continue;
+            }
 
             if (concurrent)
             {
@@ -591,9 +578,9 @@ static void runAVClockScenario(const AVClockScenario& scenario, bool concurrent)
     }
 }
 
-#define SOURCE_START_DELAY_MS 1000    /* ms - delay of the second source in the "...Before..." scenarios */
+#define SOURCE_START_DELAY_MS 1000    /* ms - the second source of a "...Before..." scenario starts this long after the first one primed the clock */
 #define PAUSE_AFTER_MS 3000           /* ms - pause this long after the clock is primed (leaves a 2 s window to check the rate before the pause) */
-#define PAUSE_TIME_MS 1500            /* ms - stay paused this long, then resume (kept short so the sources do not time out) */
+#define PAUSE_TIME_MS 400             /* ms - stay paused this long, then resume: below the sink tests' 500 ms buffer / frame wait, so a full sink does not time out while paused */
 
 /*
  * L3 scenarios: name, clock mode, audio / video / PCR, audio and video start delay (ms), playback rate,

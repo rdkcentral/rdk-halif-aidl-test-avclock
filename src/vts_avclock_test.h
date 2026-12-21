@@ -47,8 +47,8 @@ struct AVClockScenario
     bool useAudio = false;
     bool useVideo = false;
     bool usePcr = false;
-    int32_t audioStartDelayMs = 0;  /* ms - audio path starts this long after the test starts */
-    int32_t videoStartDelayMs = 0;  /* ms - video path starts this long after the test starts */
+    int32_t audioStartDelayMs = 0;  /* ms - if > 0, audio starts this long after the other source primed the clock */
+    int32_t videoStartDelayMs = 0;  /* ms - if > 0, video starts this long after the other source primed the clock */
     double playbackRate = 1.0;      /* not used in PCR mode (the clock follows the PCR samples) */
     int32_t pauseAfterMs = -1;      /* ms after priming to pause (rate 0.0); -1 = no pause */
     int32_t pauseTimeMs = 0;        /* ms - how long the clock stays paused before playbackRate is restored */
@@ -85,7 +85,7 @@ struct AVClockVideoPath
 /* One reading of the clock taken by the sampler thread */
 struct AVClockSample
 {
-    int64_t monotonicRawNs;  /* CLOCK_MONOTONIC_RAW when the sample was taken */
+    int64_t monotonicRawNs;  /* CLOCK_MONOTONIC_RAW: ClockTime.sampleTimestampNs when primed, else when read */
     bool primed;             /* false while getCurrentClockTime() returns null */
     int64_t clockTimeNs;     /* valid only when primed */
 };
@@ -136,6 +136,8 @@ private:
     void runSampler();
     void runRateControl();
     void validateRate(const AVClockRateSegment& segment, int64_t endNs);
+    bool waitForPrimed();
+    bool waitToStart(int32_t delayMs);
     double expectedRate() const;
     static int64_t getMonotonicRawNs();
 
@@ -162,7 +164,6 @@ private:
 
     std::mutex mSampleMutex;
     std::vector<AVClockSample> mSamples;
-    int64_t mSourcesEndNs = 0;  /* when the sources finished; the rate is checked only before it */
     std::vector<AVClockRateSegment> mRateSegments;  /* rate changes made while primed (pause / resume) */
 
     bool mClockOpened = false;

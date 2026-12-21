@@ -24,11 +24,12 @@
 #include "vts_avclock_test.h"
 
 #define SAMPLE_PERIOD_MS 100          /* ms - how often the sampler reads the clock */
-#define RATE_SETTLE_TIME_MS 300       /* ms - ignored after priming or a rate change before measuring the rate */
+#define RATE_SETTLE_TIME_MS 300       /* ms - ignored after priming or resuming before measuring a playing rate */
 #define MIN_RATE_WINDOW_MS 2000       /* ms - shortest window used to measure a playing rate */
-#define MIN_PAUSE_WINDOW_MS 1000      /* ms - shortest window used to check that a paused clock does not move */
-#define RATE_CONTROL_POLL_MS 20       /* ms - how often the rate control thread checks its next step */
+#define MIN_PAUSE_WINDOW_MS 150       /* ms - shortest window used to check that a paused clock does not move */
+#define POLL_PERIOD_MS 20             /* ms - how often a wait loop checks its condition */
 #define DECODER_START_TIMEOUT_MS 30000 /* ms - longest wait for the video decoder to start before starting the sink */
+#define PRIME_TIMEOUT_MS 30000        /* ms - longest wait for the clock to be primed (covers DECODER_START_TIMEOUT_MS) */
 #define RATE_TOLERANCE 0.15           /* allowed difference between measured and expected rate */
 
 /*
@@ -133,7 +134,6 @@ void AVClockTest::runTest()
             source->join();
         }
     }
-    mSourcesEndNs = getMonotonicRawNs();
 
     mStopSampler = true;
     for (std::thread* worker : {&mSamplerThread, &mRateThread})
@@ -149,6 +149,7 @@ void AVClockTest::runTest()
  * Checks the clock readings taken during the test:
  *  - onPrimed() came exactly once
  *  - once primed, the clock never returns to null and never goes backwards
+ *  - pause scenarios really paused and resumed
  *  - the clock runs at the expected rate in every rate segment (requested rate, 0.0 while paused,
  *    1.0 in PCR mode)
  */
@@ -171,7 +172,10 @@ void AVClockTest::validate()
         return;
     }
 
-    /* Once primed: always primed and never going backwards */
+    /* Once primed: always primed and never going backwards. A clock driven by a source may hold its last
+       value once the source ends (and while the paths tear down), so the rate is checked only up to the
+       last sample where the clock still moved. */
+    int64_t lastMoveNs = mSamples[firstPrimed].monotonicRawNs;
     for (size_t i = firstPrimed + 1; i < mSamples.size(); i++)
     {
         UT_ASSERT_TRUE(mSamples[i].primed) << "Clock returned to unprimed after it was primed";
@@ -179,7 +183,17 @@ void AVClockTest::validate()
         {
             UT_ASSERT_TRUE(mSamples[i].clockTimeNs >= mSamples[i - 1].clockTimeNs)
                 << "Clock went backwards: " << mSamples[i - 1].clockTimeNs << " -> " << mSamples[i].clockTimeNs;
+            if (mSamples[i].clockTimeNs > mSamples[i - 1].clockTimeNs)
+            {
+                lastMoveNs = mSamples[i].monotonicRawNs;
+            }
         }
+    }
+
+    /* A pause scenario must pause and resume before the sources end, otherwise it tested nothing */
+    if (mScenario.pauseAfterMs >= 0)
+    {
+        UT_ASSERT_EQUAL(mRateSegments.size(), 2u) << "Pause / resume did not happen before the sources ended";
     }
 
     /* Playback rate of each segment: from priming, then from each rate change made while primed */
@@ -187,19 +201,21 @@ void AVClockTest::validate()
     segments.insert(segments.end(), mRateSegments.begin(), mRateSegments.end());
     for (size_t i = 0; i < segments.size(); i++)
     {
-        const int64_t endNs = (i + 1 < segments.size()) ? segments[i + 1].startNs : mSourcesEndNs;
+        const int64_t endNs = (i + 1 < segments.size()) ? segments[i + 1].startNs : lastMoveNs;
         validateRate(segments[i], endNs);
     }
 }
 
 /*
- * Checks one rate segment: clock change / real time change, measured after the rate settled and only
- * while the sources were still running (a clock driven by a source may stop when the source ends).
+ * Checks one rate segment: clock change / real time change between startNs and endNs. A playing rate
+ * is measured after it settled; a pause is effective once setPlaybackRate(0.0) returns. A window too
+ * short to measure fails the test: the rate check is the main check of every scenario.
  */
 void AVClockTest::validateRate(const AVClockRateSegment& segment, int64_t endNs)
 {
-    const int64_t windowStartNs = segment.startNs + RATE_SETTLE_TIME_MS * 1000000LL;
-    const int64_t minWindowNs = ((segment.rate == 0.0) ? MIN_PAUSE_WINDOW_MS : MIN_RATE_WINDOW_MS) * 1000000LL;
+    const bool isPause = (segment.rate == 0.0);
+    const int64_t windowStartNs = segment.startNs + (isPause ? 0 : RATE_SETTLE_TIME_MS * 1000000LL);
+    const int64_t minWindowNs = (isPause ? MIN_PAUSE_WINDOW_MS : MIN_RATE_WINDOW_MS) * 1000000LL;
     size_t first = 0;
     while (first < mSamples.size() && mSamples[first].monotonicRawNs < windowStartNs)
     {
@@ -212,7 +228,9 @@ void AVClockTest::validateRate(const AVClockRateSegment& segment, int64_t endNs)
     }
     if (first >= mSamples.size() || (mSamples[last].monotonicRawNs - mSamples[first].monotonicRawNs) < minWindowNs)
     {
-        UT_LOG_WARNING("[AVClock %d] Window too short to check rate %.2f; not checked", mClockId.value, segment.rate);
+        UT_LOG_ERROR("[AVClock %d] Window too short to check rate %.2f (stream too short?)", mClockId.value,
+                     segment.rate);
+        UT_ASSERT_TRUE(false) << "Clock rate " << segment.rate << " could not be measured";
         return;
     }
     const double realTimeNs = static_cast<double>(mSamples[last].monotonicRawNs - mSamples[first].monotonicRawNs);
@@ -264,7 +282,10 @@ double AVClockTest::expectedRate() const
  */
 void AVClockTest::runAudioPath()
 {
-    std::this_thread::sleep_for(std::chrono::milliseconds(mScenario.audioStartDelayMs));
+    if (!waitToStart(mScenario.audioStartDelayMs))
+    {
+        return;
+    }
 
     /* Failures are reported as test failures instead of escaping the worker thread */
     try
@@ -310,7 +331,10 @@ void AVClockTest::runAudioPath()
  */
 void AVClockTest::runVideoPath()
 {
-    std::this_thread::sleep_for(std::chrono::milliseconds(mScenario.videoStartDelayMs));
+    if (!waitToStart(mScenario.videoStartDelayMs))
+    {
+        return;
+    }
 
     /* Failures are reported as test failures instead of escaping the worker thread */
     try
@@ -336,7 +360,7 @@ void AVClockTest::runVideoPath()
             {
                 break;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(RATE_CONTROL_POLL_MS));
+            std::this_thread::sleep_for(std::chrono::milliseconds(POLL_PERIOD_MS));
         }
         UT_LOG_INFO("[AVClock %d] Video decoder %d state %s before starting the sink", mClockId.value,
                     mVideoPath.decoderId.value, videodecoder::toString(decoderState).c_str());
@@ -395,9 +419,9 @@ void AVClockTest::runPcrFeeder()
  */
 void AVClockTest::runRateControl()
 {
-    while (!mStopSampler && mClockControlListener->getPrimedEventCount() == 0)
+    if (!waitForPrimed())
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(RATE_CONTROL_POLL_MS));
+        return;
     }
     const auto primedTime = std::chrono::steady_clock::now();
     struct RateChange
@@ -412,7 +436,7 @@ void AVClockTest::runRateControl()
         const auto changeTime = primedTime + std::chrono::milliseconds(change.afterPrimedMs);
         while (!mStopSampler && std::chrono::steady_clock::now() < changeTime)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(RATE_CONTROL_POLL_MS));
+            std::this_thread::sleep_for(std::chrono::milliseconds(POLL_PERIOD_MS));
         }
         if (mStopSampler)
         {
@@ -437,8 +461,10 @@ void AVClockTest::runSampler()
         if (status.isOk())
         {
             AVClockSample sample;
-            sample.monotonicRawNs = getMonotonicRawNs();
             sample.primed = clockTime.has_value();
+            /* Primed: clockTimeNs was sampled at sampleTimestampNs, so the Binder / scheduling delay is not
+               part of the measured rate */
+            sample.monotonicRawNs = sample.primed ? clockTime->sampleTimestampNs : getMonotonicRawNs();
             sample.clockTimeNs = sample.primed ? clockTime->clockTimeNs : IAVClock::UNDEFINED_TIME;
             UT_LOG_DEBUG("[AVClock %d] sample: primed=%d clockTimeNs=%lld", mClockId.value, sample.primed,
                          static_cast<long long>(sample.clockTimeNs));
@@ -453,6 +479,40 @@ void AVClockTest::runSampler()
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(SAMPLE_PERIOD_MS));
     }
+}
+
+/* Waits until onPrimed() was received; false on timeout or when the test is stopping */
+bool AVClockTest::waitForPrimed()
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(PRIME_TIMEOUT_MS);
+    while (!mStopSampler && mClockControlListener->getPrimedEventCount() == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(POLL_PERIOD_MS));
+    }
+    return mClockControlListener->getPrimedEventCount() > 0;
+}
+
+/*
+ * Delayed source ("...Before..." scenarios): starts delayMs after the other source primed the clock, so
+ * the scenario checks the priming order and not only the thread start order. Fails the test when the
+ * clock is not primed in time.
+ */
+bool AVClockTest::waitToStart(int32_t delayMs)
+{
+    if (delayMs <= 0)
+    {
+        return true;
+    }
+    if (!waitForPrimed())
+    {
+        UT_LOG_ERROR("[AVClock %d] Leading source did not prime the clock within %d ms", mClockId.value,
+                     PRIME_TIMEOUT_MS);
+        UT_ASSERT_TRUE(false);
+        return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+    return true;
 }
 
 int64_t AVClockTest::getMonotonicRawNs()
