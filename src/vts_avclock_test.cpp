@@ -35,17 +35,41 @@
 
 /*
  * Runs the four steps. cleanup() always runs, so a failed setup or test still releases the clock.
+ * Exceptions are reported as test failures: in a concurrent run each session has its own thread, and an
+ * exception escaping it would terminate the whole test process.
  */
 void AVClockTest::execute()
 {
     UT_LOG_INFO("[AVClock %d] %s (%s) starting", mClockId.value, mScenario.name.c_str(),
                 mSecure ? "secure" : "non-secure");
-    if (setup())
+    try
     {
-        runTest();
-        validate();
+        if (setup())
+        {
+            runTest();
+            validate();
+        }
     }
-    cleanup();
+    catch (const std::exception& ex)
+    {
+        UT_LOG_ERROR("[AVClock %d] Exception in the session: %s", mClockId.value, ex.what());
+        UT_ASSERT_TRUE(false);
+    }
+    catch (...)
+    {
+        UT_LOG_ERROR("[AVClock %d] Unknown exception in the session", mClockId.value);
+        UT_ASSERT_TRUE(false);
+    }
+
+    try
+    {
+        cleanup();
+    }
+    catch (...)
+    {
+        UT_LOG_ERROR("[AVClock %d] Exception in cleanup", mClockId.value);
+        UT_ASSERT_TRUE(false);
+    }
 }
 
 /*
@@ -471,6 +495,13 @@ void AVClockTest::runSampler()
         {
             AVClockSample sample;
             sample.primed = clockTime.has_value();
+            if (sample.primed)
+            {
+                /* Same field checks as AVCLOCK_GET_CURRENT_CLOCK_TIME_SUCCESS, without its per-call logging */
+                UT_ASSERT_TRUE(clockTime->clockTimeNs >= 0) << "Negative clockTimeNs " << clockTime->clockTimeNs;
+                UT_ASSERT_TRUE(clockTime->sampleTimestampNs >= 0)
+                    << "Negative sampleTimestampNs " << clockTime->sampleTimestampNs;
+            }
             /* Primed: clockTimeNs was sampled at sampleTimestampNs, so the Binder / scheduling delay is not
                part of the measured rate */
             sample.monotonicRawNs = sample.primed ? clockTime->sampleTimestampNs : getMonotonicRawNs();
