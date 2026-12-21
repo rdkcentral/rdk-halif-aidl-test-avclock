@@ -30,6 +30,7 @@
 #define POLL_PERIOD_MS 20             /* ms - how often a wait loop checks its condition */
 #define DECODER_START_TIMEOUT_MS 30000 /* ms - longest wait for the video decoder to start before starting the sink */
 #define PRIME_TIMEOUT_MS 30000        /* ms - longest wait for the clock to be primed (covers DECODER_START_TIMEOUT_MS) */
+#define SOURCE_TEARDOWN_MS 3000       /* ms - longest audio / video path teardown after the stream ends (sink cleanup waits 2 s) */
 #define RATE_TOLERANCE 0.15           /* allowed difference between measured and expected rate */
 
 /*
@@ -134,6 +135,7 @@ void AVClockTest::runTest()
             source->join();
         }
     }
+    mSourcesEndNs = getMonotonicRawNs();
 
     mStopSampler = true;
     for (std::thread* worker : {&mSamplerThread, &mRateThread})
@@ -173,8 +175,8 @@ void AVClockTest::validate()
     }
 
     /* Once primed: always primed and never going backwards. A clock driven by a source may hold its last
-       value once the source ends (and while the paths tear down), so the rate is checked only up to the
-       last sample where the clock still moved. */
+       value once the stream ends, while the paths tear down, so the rate is checked only up to the last
+       sample where the clock still moved. */
     int64_t lastMoveNs = mSamples[firstPrimed].monotonicRawNs;
     for (size_t i = firstPrimed + 1; i < mSamples.size(); i++)
     {
@@ -189,6 +191,13 @@ void AVClockTest::validate()
             }
         }
     }
+
+    /* The clock may stop moving only during the teardown: earlier means it froze while the sources still
+       played. PCR samples are sent until the feeder ends, so PCR mode has no teardown time. */
+    const int64_t teardownMs = (mScenario.useAudio || mScenario.useVideo) ? SOURCE_TEARDOWN_MS : 0;
+    const int64_t allowedHoldNs = (teardownMs + 2 * SAMPLE_PERIOD_MS) * 1000000LL;
+    UT_ASSERT_TRUE(mSourcesEndNs - lastMoveNs <= allowedHoldNs)
+        << "Clock stopped moving " << (mSourcesEndNs - lastMoveNs) / 1000000 << " ms before the sources ended";
 
     /* A pause scenario must pause and resume before the sources end, otherwise it tested nothing */
     if (mScenario.pauseAfterMs >= 0)

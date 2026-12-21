@@ -164,6 +164,7 @@ private:
 
     std::mutex mSampleMutex;
     std::vector<AVClockSample> mSamples;
+    int64_t mSourcesEndNs = 0;  /* CLOCK_MONOTONIC_RAW when all source threads finished (teardown included) */
     std::vector<AVClockRateSegment> mRateSegments;  /* rate changes made while primed (pause / resume) */
 
     bool mClockOpened = false;
