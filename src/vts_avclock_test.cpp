@@ -17,6 +17,7 @@
  *  limitations under the License.
  */
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <time.h>
@@ -32,6 +33,7 @@
 #define PRIME_TIMEOUT_MS 30000        /* ms - longest wait for the clock to be primed (covers DECODER_START_TIMEOUT_MS) */
 #define SOURCE_TEARDOWN_MS 3000       /* ms - longest audio / video path teardown after the stream ends (sink cleanup waits 2 s) */
 #define EOS_TOLERANCE_MS 500          /* ms - the clock must reach each sink's end of stream PTS within this */
+#define MAX_STALL_MS 500              /* ms - longest time a playing clock may stay at the same value */
 #define RATE_TOLERANCE 0.15           /* allowed difference between measured and expected rate */
 
 /*
@@ -176,7 +178,8 @@ void AVClockTest::runTest()
  * Checks the clock readings taken during the test:
  *  - onPrimed() came exactly once
  *  - once primed, the clock never returns to null and never goes backwards
- *  - the clock keeps moving until playback ends: it reaches each sink's end of stream PTS
+ *  - the clock keeps moving until playback ends: it reaches each sink's end of stream PTS and never
+ *    stays at the same value for long while playing
  *  - pause scenarios really paused and resumed
  *  - the clock runs at the expected rate in every rate segment (requested rate, 0.0 while paused,
  *    1.0 in PCR mode)
@@ -297,6 +300,27 @@ void AVClockTest::validateRate(const AVClockRateSegment& segment, int64_t endNs)
                 measuredRate, realTimeNs / 1e9, segment.rate);
     UT_ASSERT_TRUE(std::fabs(measuredRate - segment.rate) < RATE_TOLERANCE)
         << "Clock rate " << measuredRate << " does not match the expected rate " << segment.rate;
+
+    /* A playing clock that freezes and later jumps forward can still show the right average rate (and reach
+       the end of stream PTS): check that it never stays at the same value for long */
+    if (!isPause)
+    {
+        int64_t lastMoveNs = mSamples[first].monotonicRawNs;
+        int64_t longestStallNs = 0;
+        for (size_t i = first + 1; i <= last; i++)
+        {
+            if (mSamples[i].clockTimeNs > mSamples[i - 1].clockTimeNs)
+            {
+                lastMoveNs = mSamples[i].monotonicRawNs;
+            }
+            else
+            {
+                longestStallNs = std::max(longestStallNs, mSamples[i].monotonicRawNs - lastMoveNs);
+            }
+        }
+        UT_ASSERT_TRUE(longestStallNs <= MAX_STALL_MS * 1000000LL)
+            << "Clock did not move for " << longestStallNs / 1000000 << " ms while playing at rate " << segment.rate;
+    }
 }
 
 /*
