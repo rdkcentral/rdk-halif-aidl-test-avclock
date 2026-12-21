@@ -124,36 +124,11 @@ namespace audiodecoder {
 }
 }
 
-enum threadtype {
-    audio,
-    video,
-    pcr
-};
-
 bool isClkSinkUsable(const com::rdk::hal::audiosink::IAudioSink::Id &maudioSinkId);
 bool isClkDecoderUsable(const com::rdk::hal::audiodecoder::IAudioDecoder::Id &maudioDecoderId);
 bool isClkVideoSinkUsable(const com::rdk::hal::videosink::IVideoSink::Id &videoSinkId);
 bool isClkVideoDecoderUsable(const com::rdk::hal::videodecoder::IVideoDecoder::Id &videoDecoderId);
 int getAVClockService();
-
-// Generic function to return selected elements from a tuple at index
-template <typename TupleType, std::size_t... Indices>
-auto getTupleElements(const std::vector<TupleType>& list, size_t index, std::index_sequence<Indices...>)
-    -> std::optional<std::tuple<std::tuple_element_t<Indices, TupleType>...>> {
-
-    if (list.empty()) {
-        UT_LOG_INFO("List is empty");
-        return std::nullopt;
-    }
-
-    if (index >= list.size()) {
-        UT_LOG_INFO("Index out of range. List size: %zu", list.size());
-        return std::nullopt;
-    }
-
-    const auto& tuple = list[index];
-    return std::make_tuple(std::get<Indices>(tuple)...);
-}
 
 void vts_avclock_helper_validateCapabilities(int avClockId, const avclock::Capabilities& capabilities);
 bool vts_avclock_helper_validatePropertyValue(int avClockId, const std::optional<PropertyValue>& propertyValue, avclock::Property property);
@@ -253,19 +228,6 @@ class AVClockControllerListener : public BnAVClockControllerListener {
         {
             std::lock_guard<std::mutex> lock(mOnPrimeMutex);
             return mPrimedEventCount;
-        }
-
-        bool waitForPrimedEvent(std::chrono::seconds timeout, threadtype streamType)
-        {
-            std::unique_lock<std::mutex> lock(mOnPrimeMutex);
-            const bool eventReceived = mOnPrimeEventAvailable.wait_for(lock, timeout, [this]() {
-                return mIsPrimedEventReceived;
-            });
-            const char* streamName = (streamType == threadtype::audio) ? "audio"
-                                   : (streamType == threadtype::video) ? "video" : "pcr";
-            UT_LOG_INFO("Primed event count for %s stream: %zu (event received: %s)",
-                        streamName, mPrimedEventCount, eventReceived ? "true" : "false");
-            return eventReceived;
         }
 
         bool checkStateTransition(::com::rdk::hal::avclock::State expOldState, ::com::rdk::hal::avclock::State expNewState)

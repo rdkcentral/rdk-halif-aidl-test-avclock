@@ -85,7 +85,8 @@ struct AVClockVideoPath
 /* One reading of the clock taken by the sampler thread */
 struct AVClockSample
 {
-    int64_t monotonicRawNs;  /* CLOCK_MONOTONIC_RAW: ClockTime.sampleTimestampNs when primed, else when read */
+    int64_t monotonicRawNs;  /* CLOCK_MONOTONIC_RAW: ClockTime.sampleTimestampNs when primed, else readNs (rate) */
+    int64_t readNs;          /* CLOCK_MONOTONIC_RAW when the sampler got the reply (stall / liveness checks) */
     bool primed;             /* false while getCurrentClockTime() returns null */
     int64_t clockTimeNs;     /* valid only when primed */
 };
@@ -164,7 +165,7 @@ private:
 
     std::mutex mSampleMutex;
     std::vector<AVClockSample> mSamples;
-    int64_t mSourcesEndNs = 0;  /* CLOCK_MONOTONIC_RAW when all source threads finished (teardown included) */
+    int64_t mSourcesEndNs = 0;  /* CLOCK_MONOTONIC_RAW when all source threads finished */
     int64_t mAudioEosPts = IAVClock::UNDEFINED_TIME;  /* onEndOfStream() PTS from the audio sink */
     int64_t mVideoEosPts = IAVClock::UNDEFINED_TIME;  /* onEndOfStream() PTS from the video sink */
     std::vector<AVClockRateSegment> mRateSegments;  /* rate changes made while primed (pause / resume) */

@@ -59,32 +59,17 @@
  */
 
 #include <algorithm>
-#include <atomic>
-#include <binder/IPCThreadState.h>
 #include <binder/IServiceManager.h>
 #include <binder/ProcessState.h>
-#include <binder/Status.h>
-#include <chrono>
-#include <condition_variable>
-
-/* Wait slice used by the prime phase barrier (waits until all stream threads arrive) */
-#include <deque>
-#include <mutex>
-#include <optional>
+#include <memory>
+#include <string>
 #include <thread>
 #include <tuple>
-#include <unordered_set>
 #include <ut.h>
-#include <ut_control_plane.h>
-#include <ut_kvp_profile.h>
 #include <ut_log.h>
 #include <utils/String16.h>
 #include <vector>
 
-#include <map>
-#include <memory>
-
-#include "com/rdk/hal/avbuffer/BnAVBufferSpaceListener.h"
 #include "com/rdk/hal/avbuffer/IAVBuffer.h"
 #include "com/rdk/hal/audiosink/IAudioSink.h"
 
@@ -339,13 +324,16 @@ public:
     }
     mAVClockList.clear();
 
+    /* The capabilities were allocated in SetUp() */
     for (const auto &entry : mAudioDecoderList) {
       AUDIODECODER_UNREGISTER_EVENT_SUCCESS(std::get<1>(entry), std::get<3>(entry));
+      delete std::get<4>(entry);
     }
     mAudioDecoderList.clear();
 
     for (const auto &entry : mVideoDecoderList) {
       VIDEODECODER_UNREGISTER_EVENT_SUCCESS(std::get<1>(entry), std::get<3>(entry));
+      delete std::get<4>(entry);
     }
     mVideoDecoderList.clear();
 
@@ -470,8 +458,8 @@ static void runAVClockScenario(const AVClockScenario& scenario, bool concurrent)
 {
     auto& clockList = VTS_L3_AVClock::mAVClockList;
 
-    vector<testConfiguration_t> audioStreams;
-    vector<videoDecoderTestConfiguration_t> videoStreams;
+    std::vector<testConfiguration_t> audioStreams;
+    std::vector<videoDecoderTestConfiguration_t> videoStreams;
     std::vector<int64_t> pcrValues;
     if (scenario.useAudio)
     {
@@ -784,7 +772,7 @@ UT_ADD_TEST(VTS_L3_AVClock, AVClock_Concurrent_AutoSetVideoPlayRateFastForward)
     runAVClockTest("AutoSetVideoPlayRateFastForward", CONCURRENT);
 }
 
-/** @} */ // End of AUDIO_SINK_HALTEST L3 File
-/** @} */ // End of AUDIO_SINK_HALTEST
-/** @} */ // End of AUDIO_SINK Module
+/** @} */ // End of AVCLOCK_HALTEST_L3 File
+/** @} */ // End of AVCLOCK_HALTEST
+/** @} */ // End of AVClock Module
 /** @} */ // End of HPK

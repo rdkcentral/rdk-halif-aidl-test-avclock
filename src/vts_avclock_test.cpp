@@ -31,10 +31,28 @@
 #define POLL_PERIOD_MS 20             /* ms - how often a wait loop checks its condition */
 #define DECODER_START_TIMEOUT_MS 30000 /* ms - longest wait for the video decoder to start before starting the sink */
 #define PRIME_TIMEOUT_MS 30000        /* ms - longest wait for the clock to be primed (covers DECODER_START_TIMEOUT_MS) */
-#define SOURCE_TEARDOWN_MS 3000       /* ms - longest audio / video path teardown after the stream ends (sink cleanup waits 2 s) */
+#define PCR_HOLD_MS 200               /* ms - longest PCR clock hold before the last PCR sample (two sample periods) */
 #define EOS_TOLERANCE_MS 500          /* ms - the clock must reach each sink's end of stream PTS within this */
+#define PAUSE_TOLERANCE_MS 20         /* ms - most a paused clock may move (one audio frame) */
 #define MAX_STALL_MS 500              /* ms - longest time a playing clock may stay at the same value */
 #define RATE_TOLERANCE 0.15           /* allowed difference between measured and expected rate */
+
+/* Joins the thread when the scope ends, also on an exception: destroying a joinable std::thread terminates */
+class ThreadJoiner
+{
+public:
+    explicit ThreadJoiner(std::thread& thread) : mThread(thread) {}
+    ~ThreadJoiner()
+    {
+        if (mThread.joinable())
+        {
+            mThread.join();
+        }
+    }
+
+private:
+    std::thread& mThread;
+};
 
 /*
  * Runs the four steps. cleanup() always runs, so a failed setup or test still releases the clock.
@@ -76,8 +94,8 @@ void AVClockTest::execute()
 }
 
 /*
- * Opens the clock, sets the mode and rate (READY state only), starts the clock and checks it is
- * unprimed: no source runs yet, so getCurrentClockTime() must return null.
+ * Opens the clock, sets the mode and rate (READY state only) and reads them back, starts the clock and
+ * checks it is unprimed: no source runs yet, so getCurrentClockTime() must return null.
  */
 bool AVClockTest::setup()
 {
@@ -102,11 +120,14 @@ bool AVClockTest::setup()
     AVCLOCK_OPEN_SUCCESS(mClock, mClockControlListener, mClockController, true);
     if (mClockController == nullptr)
     {
+        UT_LOG_ERROR("[AVClock %d] open() returned no controller", mClockId.value);
+        UT_ASSERT_TRUE(false);
         return false;
     }
     mClockOpened = true;
 
     AVCLOCK_SET_CLOCK_MODE_SUCCESS(mClock, mClockController, mScenario.clockMode, true);
+    AVCLOCK_GET_CLOCK_MODE_SUCCESS(mClock, mClockController, mScenario.clockMode);
 
     if (mScenario.clockMode == avclock::ClockMode::PCR)
     {
@@ -117,6 +138,7 @@ bool AVClockTest::setup()
     else
     {
         AVCLOCK_SET_PLAYBACK_RATE_SUCCESS(mClock, mClockController, mScenario.playbackRate, true);
+        AVCLOCK_GET_PLAYBACK_RATE_SUCCESS(mClock, mClockController, mScenario.playbackRate);
     }
 
     mClockControlListener->resetPrimedEvent();
@@ -176,8 +198,8 @@ void AVClockTest::runTest()
 
 /*
  * Checks the clock readings taken during the test:
- *  - onPrimed() came exactly once
- *  - once primed, the clock never returns to null and never goes backwards
+ *  - onPrimed() came exactly once, with a valid ClockTime
+ *  - once primed, the clock never returns to null and never goes backwards (also from the onPrimed() value)
  *  - the clock keeps moving until playback ends: it reaches each sink's end of stream PTS and never
  *    stays at the same value for long while playing
  *  - pause scenarios really paused and resumed
@@ -198,15 +220,23 @@ void AVClockTest::validate()
         firstPrimed++;
     }
     UT_ASSERT_TRUE(firstPrimed < mSamples.size()) << "Clock was never primed during the test";
-    if (firstPrimed >= mSamples.size())
+    if (primedEventCount == 0 || firstPrimed >= mSamples.size())
     {
         return;
     }
 
+    /* onPrimed() carries the first valid clock value: later readings start from it */
+    const ClockTime primedClockTime = mClockControlListener->getPrimedClockTime();
+    UT_ASSERT_TRUE(primedClockTime.clockTimeNs >= 0 && primedClockTime.sampleTimestampNs >= 0)
+        << "Invalid onPrimed() ClockTime " << primedClockTime.clockTimeNs << " / " << primedClockTime.sampleTimestampNs;
+    UT_ASSERT_TRUE(mSamples[firstPrimed].clockTimeNs >= primedClockTime.clockTimeNs)
+        << "Clock " << mSamples[firstPrimed].clockTimeNs << " is before the onPrimed() value " << primedClockTime.clockTimeNs;
+
     /* Once primed: always primed and never going backwards. A clock driven by a source may hold its last
        value once the stream ends, while the paths tear down, so the rate is checked only up to the last
        sample where the clock still moved. */
-    int64_t lastMoveNs = mSamples[firstPrimed].monotonicRawNs;
+    int64_t lastMoveNs = mSamples[firstPrimed].monotonicRawNs;  /* HAL time: end of the last rate window */
+    int64_t lastMoveReadNs = mSamples[firstPrimed].readNs;     /* local time: compared with mSourcesEndNs (PCR) */
     int64_t lastClockNs = mSamples[firstPrimed].clockTimeNs;
     for (size_t i = firstPrimed + 1; i < mSamples.size(); i++)
     {
@@ -218,13 +248,14 @@ void AVClockTest::validate()
             if (mSamples[i].clockTimeNs > mSamples[i - 1].clockTimeNs)
             {
                 lastMoveNs = mSamples[i].monotonicRawNs;
+                lastMoveReadNs = mSamples[i].readNs;
                 lastClockNs = mSamples[i].clockTimeNs;
             }
         }
     }
 
     /* The sinks present frames against this clock, so a clock that froze before playback ended never
-       reaches the PTS reported by onEndOfStream(). This catches a freeze the teardown allowance below hides. */
+       reaches the PTS reported by onEndOfStream() */
     const struct
     {
         bool used;
@@ -243,12 +274,12 @@ void AVClockTest::validate()
             << sink.eosPts << " ns";
     }
 
-    /* The clock may stop moving only during the teardown: earlier means it froze while the sources still
-       played. PCR samples are sent until the feeder ends, so PCR mode has no teardown time. */
-    const int64_t teardownMs = (mScenario.useAudio || mScenario.useVideo) ? SOURCE_TEARDOWN_MS : 0;
-    const int64_t allowedHoldNs = (teardownMs + 2 * SAMPLE_PERIOD_MS) * 1000000LL;
-    UT_ASSERT_TRUE(mSourcesEndNs - lastMoveNs <= allowedHoldNs)
-        << "Clock stopped moving " << (mSourcesEndNs - lastMoveNs) / 1000000 << " ms before the sources ended";
+    /* PCR has no end of stream: the feeder sends samples until it ends, so the clock must move until then */
+    if (mScenario.usePcr)
+    {
+        UT_ASSERT_TRUE(mSourcesEndNs - lastMoveReadNs <= PCR_HOLD_MS * 1000000LL)
+            << "Clock stopped moving " << (mSourcesEndNs - lastMoveReadNs) / 1000000 << " ms before the last PCR sample";
+    }
 
     /* A pause scenario must pause and resume before the sources end, otherwise it tested nothing */
     if (mScenario.pauseAfterMs >= 0)
@@ -298,29 +329,34 @@ void AVClockTest::validateRate(const AVClockRateSegment& segment, int64_t endNs)
     const double measuredRate = clockTimeNs / realTimeNs;
     UT_LOG_INFO("[AVClock %d] Measured rate %.3f over %.1f s (expected %.2f)", mClockId.value,
                 measuredRate, realTimeNs / 1e9, segment.rate);
+    if (isPause)
+    {
+        /* Rate 0.0 pauses the clock (IAVClockController.setPlaybackRate): it must not move */
+        UT_ASSERT_TRUE(clockTimeNs <= PAUSE_TOLERANCE_MS * 1e6)
+            << "Paused clock moved " << clockTimeNs / 1e6 << " ms in " << realTimeNs / 1e6 << " ms";
+        return;
+    }
     UT_ASSERT_TRUE(std::fabs(measuredRate - segment.rate) < RATE_TOLERANCE)
         << "Clock rate " << measuredRate << " does not match the expected rate " << segment.rate;
 
     /* A playing clock that freezes and later jumps forward can still show the right average rate (and reach
-       the end of stream PTS): check that it never stays at the same value for long */
-    if (!isPause)
+       the end of stream PTS): check that it never stays at the same value for long. Local read times are
+       used, because a stale HAL reply repeats its sampleTimestampNs as well */
+    int64_t lastMoveNs = mSamples[first].readNs;
+    int64_t longestStallNs = 0;
+    for (size_t i = first + 1; i <= last; i++)
     {
-        int64_t lastMoveNs = mSamples[first].monotonicRawNs;
-        int64_t longestStallNs = 0;
-        for (size_t i = first + 1; i <= last; i++)
+        if (mSamples[i].clockTimeNs > mSamples[i - 1].clockTimeNs)
         {
-            if (mSamples[i].clockTimeNs > mSamples[i - 1].clockTimeNs)
-            {
-                lastMoveNs = mSamples[i].monotonicRawNs;
-            }
-            else
-            {
-                longestStallNs = std::max(longestStallNs, mSamples[i].monotonicRawNs - lastMoveNs);
-            }
+            lastMoveNs = mSamples[i].readNs;
         }
-        UT_ASSERT_TRUE(longestStallNs <= MAX_STALL_MS * 1000000LL)
-            << "Clock did not move for " << longestStallNs / 1000000 << " ms while playing at rate " << segment.rate;
+        else
+        {
+            longestStallNs = std::max(longestStallNs, mSamples[i].readNs - lastMoveNs);
+        }
     }
+    UT_ASSERT_TRUE(longestStallNs <= MAX_STALL_MS * 1000000LL)
+        << "Clock did not move for " << longestStallNs / 1000000 << " ms while playing at rate " << segment.rate;
 }
 
 /*
@@ -379,6 +415,7 @@ void AVClockTest::runAudioPath()
                                     mAudioPath.decoderEventListener, mAVBufferManager, mAVbufferHelper,
                                     mSecure, mAudioPath.streamConfig, isSinkAttached);
         std::thread decodeThread(&AudioDecoderTest::run, &decodeTest, false);
+        ThreadJoiner decodeJoiner(decodeThread);
 
         AudioSinkTest sinkTest(mAudioPath.sinkId, mAudioPath.sink, mAudioPath.decoder,
                                mAudioPath.sinkControlListener, mAudioPath.sinkEventListener,
@@ -386,9 +423,10 @@ void AVClockTest::runAudioPath()
                                mClockId, mSecure, mAudioPath.streamConfig, isClockInUse, isMixerConnected);
         sinkTest.run();
 
-        /* The sink test reads only the controller listener's onEndOfStream(); the event listener keeps it */
+        /* The sink test reads only the controller listener's onEndOfStream(); the event listener keeps it.
+           Read them all: the last one is this run's (an earlier failed run may have left one) */
         int64_t eosPts = IAVClock::UNDEFINED_TIME;
-        if (mAudioPath.sinkEventListener->getNextEndOfStreamPTS(eosPts))
+        while (mAudioPath.sinkEventListener->getNextEndOfStreamPTS(eosPts))
         {
             mAudioEosPts = eosPts;
         }
@@ -437,6 +475,7 @@ void AVClockTest::runVideoPath()
         /* Frames were read in setup() */
         videoDecoderTest& decodeTest = *mVideoDecodeTest;
         std::thread decodeThread(&videoDecoderTest::run, &decodeTest);
+        ThreadJoiner decodeJoiner(decodeThread);
 
         /* Start the sink only once the decoder is STARTED: the sink test waits a limited time for the
            first frame, and decoder start-up can take longer (e.g. several decoders starting together) */
@@ -566,7 +605,8 @@ void AVClockTest::runSampler()
             }
             /* Primed: clockTimeNs was sampled at sampleTimestampNs, so the Binder / scheduling delay is not
                part of the measured rate */
-            sample.monotonicRawNs = sample.primed ? clockTime->sampleTimestampNs : getMonotonicRawNs();
+            sample.readNs = getMonotonicRawNs();
+            sample.monotonicRawNs = sample.primed ? clockTime->sampleTimestampNs : sample.readNs;
             sample.clockTimeNs = sample.primed ? clockTime->clockTimeNs : IAVClock::UNDEFINED_TIME;
             UT_LOG_DEBUG("[AVClock %d] sample: primed=%d clockTimeNs=%lld", mClockId.value, sample.primed,
                          static_cast<long long>(sample.clockTimeNs));
