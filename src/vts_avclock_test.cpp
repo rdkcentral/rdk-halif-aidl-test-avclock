@@ -31,6 +31,7 @@
 #define DECODER_START_TIMEOUT_MS 30000 /* ms - longest wait for the video decoder to start before starting the sink */
 #define PRIME_TIMEOUT_MS 30000        /* ms - longest wait for the clock to be primed (covers DECODER_START_TIMEOUT_MS) */
 #define SOURCE_TEARDOWN_MS 3000       /* ms - longest audio / video path teardown after the stream ends (sink cleanup waits 2 s) */
+#define EOS_TOLERANCE_MS 500          /* ms - the clock must reach each sink's end of stream PTS within this */
 #define RATE_TOLERANCE 0.15           /* allowed difference between measured and expected rate */
 
 /*
@@ -175,6 +176,7 @@ void AVClockTest::runTest()
  * Checks the clock readings taken during the test:
  *  - onPrimed() came exactly once
  *  - once primed, the clock never returns to null and never goes backwards
+ *  - the clock keeps moving until playback ends: it reaches each sink's end of stream PTS
  *  - pause scenarios really paused and resumed
  *  - the clock runs at the expected rate in every rate segment (requested rate, 0.0 while paused,
  *    1.0 in PCR mode)
@@ -202,6 +204,7 @@ void AVClockTest::validate()
        value once the stream ends, while the paths tear down, so the rate is checked only up to the last
        sample where the clock still moved. */
     int64_t lastMoveNs = mSamples[firstPrimed].monotonicRawNs;
+    int64_t lastClockNs = mSamples[firstPrimed].clockTimeNs;
     for (size_t i = firstPrimed + 1; i < mSamples.size(); i++)
     {
         UT_ASSERT_TRUE(mSamples[i].primed) << "Clock returned to unprimed after it was primed";
@@ -212,8 +215,29 @@ void AVClockTest::validate()
             if (mSamples[i].clockTimeNs > mSamples[i - 1].clockTimeNs)
             {
                 lastMoveNs = mSamples[i].monotonicRawNs;
+                lastClockNs = mSamples[i].clockTimeNs;
             }
         }
+    }
+
+    /* The sinks present frames against this clock, so a clock that froze before playback ended never
+       reaches the PTS reported by onEndOfStream(). This catches a freeze the teardown allowance below hides. */
+    const struct
+    {
+        bool used;
+        int64_t eosPts;
+        const char* name;
+    } sinks[] = {{mScenario.useAudio, mAudioEosPts, "audio"}, {mScenario.useVideo, mVideoEosPts, "video"}};
+    for (const auto& sink : sinks)
+    {
+        if (!sink.used)
+        {
+            continue;
+        }
+        UT_ASSERT_TRUE(sink.eosPts != IAVClock::UNDEFINED_TIME) << "No onEndOfStream() PTS from the " << sink.name << " sink";
+        UT_ASSERT_TRUE(lastClockNs >= sink.eosPts - EOS_TOLERANCE_MS * 1000000LL)
+            << "Clock stopped at " << lastClockNs << " ns, before the " << sink.name << " end of stream PTS "
+            << sink.eosPts << " ns";
     }
 
     /* The clock may stop moving only during the teardown: earlier means it froze while the sources still
@@ -338,6 +362,13 @@ void AVClockTest::runAudioPath()
                                mClockId, mSecure, mAudioPath.streamConfig, isClockInUse, isMixerConnected);
         sinkTest.run();
 
+        /* The sink test reads only the controller listener's onEndOfStream(); the event listener keeps it */
+        int64_t eosPts = IAVClock::UNDEFINED_TIME;
+        if (mAudioPath.sinkEventListener->getNextEndOfStreamPTS(eosPts))
+        {
+            mAudioEosPts = eosPts;
+        }
+
         /* Wait for the decoder to finish, then close its session (and pool) now that the pipeline is done */
         if (decodeThread.joinable())
         {
@@ -403,6 +434,13 @@ void AVClockTest::runVideoPath()
                                mVideoPath.decoderControlListener, mAVBufferManager, mVideoPath.decoderId,
                                mClockId, mVideoPath.streamConfig, isClockInUse, isPlaneMapped);
         sinkTest.run();
+
+        /* The sink test clears the EOS list when it starts; the last entry is the final onEndOfStream() */
+        const std::vector<int64_t> eosPts = mVideoPath.sinkEventListener->getEosPTS();
+        if (!eosPts.empty())
+        {
+            mVideoEosPts = eosPts.back();
+        }
 
         /* Wait for the decoder to finish, then close its session before the test objects go out of scope */
         if (decodeThread.joinable())
